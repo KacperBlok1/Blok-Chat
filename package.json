@@ -1,0 +1,124 @@
+{
+  "name": "blok-chat",
+  "displayName": "Blok-Chat",
+  "description": "Lekki, szybki czat AI w głównym panelu VS Code z obsługą Thinking na żywo, edycją wielu plików, terminalem, 3 poziomami permisji, MCP (Blender, Roblox), podglądem renderów, Diff oraz paskiem limitów 5h/7d.",
+  "version": "1.3.3",
+  "publisher": "blok-local",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KacperBlok1/blok-chat.git"
+  },
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "AI",
+    "Chat",
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "blokChat.openChat",
+        "title": "Blok-Chat: Otwórz czat (środkowa karta)",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "blokChat.openChatBeside",
+        "title": "Blok-Chat: Otwórz czat obok kodu (Split)",
+        "icon": "$(split-horizontal)"
+      },
+      {
+        "command": "blokChat.sendSelection",
+        "title": "Blok-Chat: Wyślij zaznaczenie do czatu"
+      },
+      {
+        "command": "blokChat.sendActiveFile",
+        "title": "Blok-Chat: Wyślij aktywny plik do czatu"
+      },
+      {
+        "command": "blokChat.sendProblems",
+        "title": "Blok-Chat: Wyślij błędy (Problems) do czatu"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "blokChat.openChat",
+        "key": "ctrl+shift+l",
+        "mac": "cmd+shift+l"
+      },
+      {
+        "command": "blokChat.openChatBeside",
+        "key": "ctrl+alt+l",
+        "mac": "cmd+alt+l"
+      },
+      {
+        "command": "blokChat.sendSelection",
+        "key": "ctrl+shift+k",
+        "mac": "cmd+shift+k",
+        "when": "editorTextFocus && editorHasSelection"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "blokChat.sendSelection",
+          "when": "editorHasSelection",
+          "group": "navigation@1"
+        },
+        {
+          "command": "blokChat.sendActiveFile",
+          "group": "navigation@2"
+        },
+        {
+          "command": "blokChat.sendProblems",
+          "group": "navigation@3"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "blokChat.openChatBeside",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Blok-Chat",
+      "properties": {
+        "blokChat.defaultOpenBeside": {
+          "type": "boolean",
+          "default": false,
+          "description": "Otwieraj Blok-Chat domyślnie obok aktywnego kodu zamiast w bieżącej kolumnie."
+        },
+        "blokChat.maxToolIterations": {
+          "type": "number",
+          "default": 15,
+          "description": "Maksymalna liczba kolejnych wywołań narzędzi MCP w jednej turze odpowiedzi."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "package": "npm run build && npx @vscode/vsce package --allow-missing-repository"
+  },
+  "dependencies": {
+    "highlight.js": "^11.11.1",
+    "marked": "^15.0.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.2.2",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3"
+  }
+}
