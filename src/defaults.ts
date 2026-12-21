@@ -48,7 +48,7 @@ export const DEFAULT_PROVIDERS: ProviderConfig[] = [
     vendorLabel: 'Lokalny',
     protocol: 'openai-compatible',
     enabled: true,
-    baseUrl: 'http://localhost:1234/v1',
+    baseUrl: 'http://localhost:8080/v1',
     apiKeySecretName: 'blok.apikey.local',
     models: [
       makeModel(

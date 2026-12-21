@@ -2,7 +2,7 @@
   "name": "blok-chat",
   "displayName": "Blok-Chat",
   "description": "Lekki, szybki czat AI w głównym panelu VS Code z obsługą Thinking na żywo, edycją wielu plików, terminalem, 3 poziomami permisji, MCP (Blender, Roblox), podglądem renderów, Diff oraz paskiem limitów 5h/7d.",
-  "version": "1.3.3",
+  "version": "1.3.4",
   "publisher": "blok-local",
   "repository": {
     "type": "git",

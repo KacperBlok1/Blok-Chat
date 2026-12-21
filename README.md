@@ -85,7 +85,7 @@ Lekka, szybka wtyczka AI do **Visual Studio Code**, działająca jako normalna k
 
 1. Otwórz **Blok-Chat** (`Ctrl + Shift + L`).
 2. Kliknij przycisk **`Modele`** w prawym górnym rogu:
-   - **Lokalny model (Qwen / llama.cpp / LM Studio / Ollama):** podaj `Base URL` swojego serwera (np. `http://localhost:1234/v1` lub `http://localhost:8080/v1`) i kliknij **Zapisz i zaciągnij** — lista modeli pobierze się automatycznie z `/v1/models`.
+   - **Lokalny model (Qwen / llama.cpp / LM Studio / Ollama):** domyślny `Base URL` to `http://localhost:8080/v1` (możesz zmienić np. na `http://localhost:1234/v1` dla LM Studio) — kliknij **Zapisz i zaciągnij**, a lista modeli pobierze się automatycznie z `/v1/models`.
    - **Anthropic / Google Gemini / OpenRouter / OpenAI:** włącz wybranych dostawców, wklej klucz API i kliknij **Zapisz i zaciągnij**.
 3. *(Opcjonalnie)* Kliknij **`MCP`** w górnym pasku, aby podpiąć serwery MCP (np. oficjalny Blender Lab MCP dla Blendera 5.1+, Roblox Studio MCP lub zaimportować konfigurację z Cline).
 
