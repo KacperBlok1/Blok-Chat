@@ -1,20 +1,40 @@
+import * as crypto from 'crypto';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import {
+  buildCompactionSystemPrompt,
+  buildCompactionTranscript,
+  estimateSingleMessageTokens,
+  getActiveMessagesWindow,
+  planCompactionSplit,
+} from './compaction';
+import {
+  buildConversationTurns,
+  computeSessionContextTokens,
+  describeLiveToolStatus,
+} from './conversationTurns';
 import {
   BLENDER_ESSENTIAL_TOOLS,
   estimateCostUsd,
   estimateTokens,
+  readClineMcpConfigs,
 } from './defaults';
+import { getBuiltInMcpPresets } from './sharedConstants';
 import { PrismDiffProvider } from './diffProvider';
 import {
+  exportSessionToMarkdown,
+  insertCodeIntoEditor,
+  previewAndApplyCodeDiff,
+  saveSessionToObsidianFile,
+} from './exporters';
+import {
   fetchProviderLatestModels,
-  LlmConversationTurn,
   streamLlmTurn,
 } from './llmProviders';
 import { loadLocalImageAsAttachment, McpManager } from './mcpManager';
 import { PrismStorage } from './storage';
+import { SttManager } from './sttManager';
 import {
   ActivityStep,
   ChatMessage,
@@ -28,19 +48,20 @@ import {
   ProviderVendor,
   SamplingSettings,
   StateSnapshot,
+  SttSettings,
   ToolCallRecord,
 } from './types';
 import {
   buildPendingApproval,
   executeWorkspaceTool,
-  findWorkspaceFiles,
+  findWorkspaceMentions,
   getWorkspaceTools,
   getWorkspaceToolsTokenOverhead,
   isWorkspaceTool,
   loadProjectRulesFile,
   openWorkspaceFileInEditor,
-  readWorkspaceFileAttachment,
   requiresApproval,
+  resolveWorkspaceMentionAttachment,
   revertCheckpointEntries,
   snapshotFileForCheckpoint,
 } from './workspaceTools';
@@ -49,7 +70,10 @@ export class PrismChatController {
   private panel: vscode.WebviewPanel | undefined;
   private lastCodeEditor: vscode.TextEditor | undefined;
   private abortController: AbortController | null = null;
+  private activeGenerationPromise: Promise<void> | null = null;
   private isGenerating = false;
+  private webviewReady = false;
+  private pendingAttachmentsBeforeReady: ContextAttachment[] = [];
   private liveStatus: LiveStatus | null = null;
   private isSyncingModels = false;
   private pendingApproval: PendingApproval | null = null;
@@ -61,7 +85,8 @@ export class PrismChatController {
     private readonly context: vscode.ExtensionContext,
     private readonly storage: PrismStorage,
     private readonly mcpManager: McpManager,
-    private readonly diffProvider: PrismDiffProvider
+    private readonly diffProvider: PrismDiffProvider,
+    private readonly sttManager: SttManager
   ) {
     this.lastCodeEditor = vscode.window.activeTextEditor;
 
@@ -69,7 +94,7 @@ export class PrismChatController {
       vscode.window.onDidChangeActiveTextEditor((ed) => {
         if (ed && ed.document.uri.scheme !== PrismDiffProvider.scheme) {
           this.lastCodeEditor = ed;
-          void this.postState();
+          void this.postEditorInfo();
         }
       }),
       vscode.window.onDidChangeTextEditorSelection((ev) => {
@@ -90,7 +115,52 @@ export class PrismChatController {
       void this.postState();
     });
 
+    this.sttManager.setOnStatusChange((sttStatus) => {
+      this.panel?.webview.postMessage({ type: 'sttStatus', sttStatus });
+    });
+
     this.mcpManager.syncConfigs(this.storage.getMcpConfigs());
+  }
+
+  async toggleVoice(): Promise<void> {
+    if (!this.panel) {
+      this.open(false);
+    }
+    const curState = this.sttManager.getStatus().state;
+    try {
+      if (curState === 'idle') {
+        await this.sttManager.startRecording();
+      } else if (curState === 'recording') {
+        const settings = this.storage.getSttSettings();
+        const text = await this.sttManager.stopAndTranscribe(settings);
+        if (text) {
+          this.panel?.webview.postMessage({
+            type: 'sttTranscript',
+            text,
+            autoSend: settings.autoSend,
+          });
+        } else if (!this.sttManager.wasCancelled()) {
+          this.panel?.webview.postMessage({
+            type: 'toast',
+            level: 'info',
+            text: 'Nie wykryto mowy w nagraniu.',
+          });
+        }
+      } else if (curState === 'transcribing') {
+        this.sttManager.cancel();
+        this.panel?.webview.postMessage({
+          type: 'toast',
+          level: 'info',
+          text: 'Anulowano transkrypcję.',
+        });
+      }
+    } catch (err: any) {
+      this.panel?.webview.postMessage({
+        type: 'toast',
+        level: 'error',
+        text: err?.message || String(err),
+      });
+    }
   }
 
   open(beside = false): void {
@@ -104,6 +174,7 @@ export class PrismChatController {
       return;
     }
 
+    this.webviewReady = false;
     this.panel = vscode.window.createWebviewPanel(
       'blokChatPanel',
       'Blok-Chat',
@@ -114,6 +185,7 @@ export class PrismChatController {
         localResourceRoots: [
           vscode.Uri.joinPath(this.context.extensionUri, 'dist'),
           vscode.Uri.joinPath(this.context.extensionUri, 'media'),
+          vscode.Uri.file(this.storage.getMediaDir()),
         ],
       }
     );
@@ -128,11 +200,23 @@ export class PrismChatController {
 
     this.panel.onDidDispose(() => {
       this.panel = undefined;
+      this.webviewReady = false;
     });
 
     this.panel.webview.onDidReceiveMessage((msg) => {
       void this.handleMessage(msg);
     });
+  }
+
+  private enqueueOrPostAttachment(att: ContextAttachment): void {
+    if (this.panel && this.webviewReady) {
+      this.panel.webview.postMessage({
+        type: 'addAttachment',
+        attachment: att,
+      });
+    } else {
+      this.pendingAttachmentsBeforeReady.push(att);
+    }
   }
 
   attachSelectionToChat(openBeside = true): void {
@@ -145,12 +229,7 @@ export class PrismChatController {
     }
     const att = this.buildSelectionAttachment(ed);
     this.open(openBeside);
-    setTimeout(() => {
-      this.panel?.webview.postMessage({
-        type: 'addAttachment',
-        attachment: att,
-      });
-    }, 120);
+    this.enqueueOrPostAttachment(att);
   }
 
   attachActiveFileToChat(openBeside = true): void {
@@ -161,12 +240,7 @@ export class PrismChatController {
     }
     const att = this.buildFileAttachment(ed);
     this.open(openBeside);
-    setTimeout(() => {
-      this.panel?.webview.postMessage({
-        type: 'addAttachment',
-        attachment: att,
-      });
-    }, 120);
+    this.enqueueOrPostAttachment(att);
   }
 
   attachProblemsToChat(openBeside = true): void {
@@ -178,12 +252,7 @@ export class PrismChatController {
       return;
     }
     this.open(openBeside);
-    setTimeout(() => {
-      this.panel?.webview.postMessage({
-        type: 'addAttachment',
-        attachment: att,
-      });
-    }, 120);
+    this.enqueueOrPostAttachment(att);
   }
 
   private getTargetEditor(): vscode.TextEditor | undefined {
@@ -307,35 +376,40 @@ export class PrismChatController {
     });
   }
 
-  private computeSessionContextTokens(session: ChatSession): number {
-    const sysPrompt =
-      session.customSystemPrompt !== undefined
-        ? session.customSystemPrompt
-        : this.storage.getDefaultSystemPrompt();
-
-    let total = estimateTokens(sysPrompt);
-    total += this.mcpManager.getActiveToolsTokenOverhead();
-    if (this.storage.getWorkspaceToolsEnabled()) {
-      total += getWorkspaceToolsTokenOverhead();
+  private toWebviewImage(
+    webview: vscode.Webview,
+    img: ImageAttachment
+  ): ImageAttachment {
+    const mediaFile = this.storage.ensureImageExternalized(img);
+    if (mediaFile) {
+      const mediaPath = path.join(this.storage.getMediaDir(), mediaFile);
+      const uri = webview
+        .asWebviewUri(vscode.Uri.file(mediaPath))
+        .toString();
+      return {
+        ...img,
+        mediaFile,
+        dataUrl: uri,
+      };
     }
+    return img;
+  }
 
-    for (const m of session.messages) {
-      total += estimateTokens(m.content || '');
-      if (m.attachments) {
-        for (const a of m.attachments) total += estimateTokens(a.content);
-      }
-      if (m.toolCalls) {
-        for (const tc of m.toolCalls) {
-          total += estimateTokens(
-            JSON.stringify(tc.args || {}) + (tc.resultText || '')
-          );
-        }
-      }
-      if (m.images && m.images.length > 0) {
-        total += m.images.length * 800;
-      }
-    }
-    return total;
+  private toWebviewSession(
+    webview: vscode.Webview,
+    session: ChatSession
+  ): ChatSession {
+    return {
+      ...session,
+      messages: session.messages.map((m) => ({
+        ...m,
+        images: m.images?.map((img) => this.toWebviewImage(webview, img)),
+        // Strip duplicate heavy base64 images from toolCalls in UI snapshot (gallery renders m.images)
+        toolCalls: m.toolCalls?.map((tc) =>
+          tc.images ? { ...tc, images: undefined } : tc
+        ),
+      })),
+    };
   }
 
   private async postState(): Promise<void> {
@@ -343,6 +417,10 @@ export class PrismChatController {
     const activeSession = this.storage.getActiveSession();
     const providers = await this.storage.getProvidersWithKeyStatus();
     const rulesInfo = loadProjectRulesFile();
+    const webviewSession = this.toWebviewSession(
+      this.panel.webview,
+      activeSession
+    );
     const snapshot: StateSnapshot = {
       sessions: this.storage.listSessionSummaries().map((s) => ({
         id: s.id,
@@ -350,14 +428,19 @@ export class PrismChatController {
         updatedAt: s.updatedAt,
         messageCount: s.messageCount,
       })),
-      activeSession,
+      activeSession: webviewSession,
       providers,
       availableModels: this.storage.getAvailableModels(),
       sampling: this.storage.getSampling(),
       defaultSystemPrompt: this.storage.getDefaultSystemPrompt(),
       mcpConfigs: this.storage.getMcpConfigs(),
       mcpStates: this.mcpManager.getStates(),
-      activeContextTokens: this.computeSessionContextTokens(activeSession),
+      activeContextTokens: computeSessionContextTokens({
+        session: activeSession,
+        storage: this.storage,
+        mcpManager: this.mcpManager,
+        preloadedRules: rulesInfo,
+      }),
       mcpToolsTokenOverhead: this.mcpManager.getActiveToolsTokenOverhead(),
       workspaceToolsEnabled: this.storage.getWorkspaceToolsEnabled(),
       workspaceToolsTokenOverhead: this.storage.getWorkspaceToolsEnabled()
@@ -373,6 +456,8 @@ export class PrismChatController {
       isSyncingModels: this.isSyncingModels,
       usage: this.storage.getUsageDashboard(),
       activeEditorInfo: this.getEditorInfo(),
+      sttSettings: this.storage.getSttSettings(),
+      sttStatus: this.sttManager.getStatus(),
     };
     this.panel.webview.postMessage({ type: 'state', state: snapshot });
   }
@@ -386,8 +471,12 @@ export class PrismChatController {
     try {
       const models = await fetchProviderLatestModels(provider, apiKey);
       if (models.length > 0) {
+        const preservedCustom = provider.models.filter(
+          (m) => m.isCustom && !models.some((fetched) => fetched.id === m.id)
+        );
+        const mergedModels = [...preservedCustom, ...models];
         this.storage.updateProvider(providerId, {
-          models,
+          models: mergedModels,
           lastSyncedAt: Date.now(),
           syncError: undefined,
         });
@@ -451,7 +540,15 @@ export class PrismChatController {
     try {
       switch (msg.type) {
         case 'ready':
+          this.webviewReady = true;
           await this.postState();
+          while (this.pendingAttachmentsBeforeReady.length > 0) {
+            const att = this.pendingAttachmentsBeforeReady.shift()!;
+            this.panel?.webview.postMessage({
+              type: 'addAttachment',
+              attachment: att,
+            });
+          }
           // Background live sync of ALL enabled providers if never synced or stale (> 2h)
           {
             const staleCutoff = Date.now() - 2 * 3600 * 1000;
@@ -514,7 +611,9 @@ export class PrismChatController {
           if (
             !this.pendingApproval ||
             !this.approvalResolver ||
-            (msg.approvalId && msg.approvalId !== this.pendingApproval.id)
+            typeof msg.approvalId !== 'string' ||
+            !msg.approvalId ||
+            msg.approvalId !== this.pendingApproval.id
           ) {
             break;
           }
@@ -545,7 +644,7 @@ export class PrismChatController {
           break;
 
         case 'newSession':
-          this.abortController?.abort();
+          await this.cancelActiveGenerationAndWait();
           this.storage.createSession();
           await this.postState();
           break;
@@ -555,16 +654,35 @@ export class PrismChatController {
           break;
 
         case 'selectSession':
-          this.abortController?.abort();
+          await this.cancelActiveGenerationAndWait();
           this.storage.setActiveSession(String(msg.id));
           await this.postState();
           break;
 
         case 'deleteSession':
-          this.abortController?.abort();
+          await this.cancelActiveGenerationAndWait();
           this.storage.deleteSession(String(msg.id));
           await this.postState();
           break;
+
+        case 'promptRenameSession': {
+          const id = String(msg.id || '');
+          if (!id) break;
+          const summary = this.storage
+            .listSessionSummaries()
+            .find((s) => s.id === id);
+          const nextTitle = await vscode.window.showInputBox({
+            title: 'Zmień nazwę rozmowy',
+            prompt: 'Podaj nową nazwę rozmowy',
+            value: summary?.title || '',
+            ignoreFocusOut: true,
+          });
+          if (nextTitle !== undefined && nextTitle.trim()) {
+            this.storage.renameSession(id, nextTitle.trim());
+            await this.postState();
+          }
+          break;
+        }
 
         case 'renameSession':
           this.storage.renameSession(String(msg.id), String(msg.title || ''));
@@ -599,6 +717,19 @@ export class PrismChatController {
           }
           await this.syncProviderModels(id, false);
           await this.postState();
+          break;
+        }
+
+        case 'clearProviderApiKey': {
+          const id = String(msg.id) as ProviderVendor;
+          const provider = this.storage.getProvider(id);
+          await this.storage.setProviderApiKey(id, '');
+          await this.postState();
+          this.panel?.webview.postMessage({
+            type: 'toast',
+            level: 'info',
+            text: `Usunięto zapisany klucz API (${provider.vendorLabel}).`,
+          });
           break;
         }
 
@@ -648,7 +779,12 @@ export class PrismChatController {
 
         case 'setCustomSystemPrompt': {
           const s = this.storage.getActiveSession();
-          s.customSystemPrompt = String(msg.prompt ?? '');
+          if (msg.clear || msg.prompt === null) {
+            s.customSystemPrompt = undefined;
+          } else {
+            const val = String(msg.prompt ?? '').trim();
+            s.customSystemPrompt = val ? val : undefined;
+          }
           s.updatedAt = Date.now();
           this.storage.save();
           await this.postState();
@@ -658,10 +794,23 @@ export class PrismChatController {
         case 'setDefaultSystemPrompt': {
           const prompt = String(msg.prompt ?? '');
           this.storage.setDefaultSystemPrompt(prompt);
-          const s = this.storage.getActiveSession();
-          s.customSystemPrompt = undefined;
-          this.storage.save();
           await this.postState();
+          break;
+        }
+
+        case 'continueAfterMaxSteps': {
+          if (this.isGenerating) break;
+          const s = this.storage.getActiveSession();
+          const target = s.messages.find((m) => m.id === msg.messageId);
+          if (target) {
+            target.reachedMaxSteps = undefined;
+            this.storage.save();
+          }
+          await this.runUserMessage(
+            'Kontynuuj dokładnie od miejsca, w którym się zatrzymałeś i dokończ zadanie.',
+            [],
+            []
+          );
           break;
         }
 
@@ -678,12 +827,11 @@ export class PrismChatController {
         }
 
         case 'restartMcpServer': {
-          const cfg = this.storage
-            .getMcpConfigs()
-            .find((c) => c.id === msg.id);
+          const configs = this.storage.getMcpConfigs();
+          const cfg = configs.find((c) => c.id === msg.id);
           if (cfg) {
             cfg.enabled = true;
-            this.storage.save();
+            this.storage.setMcpConfigs(configs);
             await this.mcpManager.connectServer(cfg);
             await this.postState();
           }
@@ -719,9 +867,107 @@ export class PrismChatController {
           break;
         }
 
+        case 'applyMcpPreset': {
+          const serverId = String(msg.id || '');
+          const presetId = String(msg.presetId || '');
+          const configs = this.storage.getMcpConfigs();
+          const target = configs.find((c) => c.id === serverId);
+          if (!target || !presetId) break;
+          const st = this.mcpManager
+            .getStates()
+            .find((s) => s.id === serverId);
+          const availableToolNames = (st?.tools || []).map((t) => t.name);
+          const allPresets = [
+            ...getBuiltInMcpPresets(serverId, availableToolNames),
+            ...(target.presets || []),
+          ];
+          const found = allPresets.find((p) => p.id === presetId);
+          if (found) {
+            target.enabledTools = [...found.tools];
+            this.storage.setMcpConfigs(configs);
+            this.mcpManager.syncConfigs(configs);
+            await this.postState();
+          }
+          break;
+        }
+
+        case 'promptSaveMcpPreset': {
+          const serverId = String(msg.id || '');
+          const configs = this.storage.getMcpConfigs();
+          const target = configs.find((c) => c.id === serverId);
+          if (!target) break;
+          const st = this.mcpManager
+            .getStates()
+            .find((s) => s.id === serverId);
+          const allServerTools = (st?.tools || []).map((t) => t.name);
+          const selectedTools =
+            target.enabledTools === null || target.enabledTools === undefined
+              ? allServerTools
+              : target.enabledTools;
+          if (selectedTools.length === 0) {
+            this.panel?.webview.postMessage({
+              type: 'toast',
+              level: 'warn',
+              text: 'Zaznacz przynajmniej jedno narzędzie MCP przed zapisaniem presetu.',
+            });
+            break;
+          }
+          const name = await vscode.window.showInputBox({
+            title: `Zapisz preset narzędzi MCP (${serverId})`,
+            prompt: `Podaj nazwę presetu dla ${selectedTools.length} wybranych narzędzi`,
+            placeHolder: 'np. Rigging, Luau UI, Animacja',
+            ignoreFocusOut: true,
+          });
+          if (!name || !name.trim()) break;
+          const cleanName = name.trim().slice(0, 36);
+          const presets = Array.isArray(target.presets)
+            ? [...target.presets]
+            : [];
+          const existingIdx = presets.findIndex(
+            (p) => p.name.toLowerCase() === cleanName.toLowerCase()
+          );
+          const nextEntry = {
+            id:
+              existingIdx >= 0
+                ? presets[existingIdx].id
+                : `custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            name: cleanName,
+            tools: [...selectedTools],
+          };
+          if (existingIdx >= 0) presets[existingIdx] = nextEntry;
+          else presets.push(nextEntry);
+          target.presets = presets;
+          this.storage.setMcpConfigs(configs);
+          await this.postState();
+          this.panel?.webview.postMessage({
+            type: 'toast',
+            level: 'info',
+            text: `Zapisano preset "${cleanName}" (${selectedTools.length} narzędzi).`,
+          });
+          break;
+        }
+
+        case 'deleteMcpPreset': {
+          const serverId = String(msg.id || '');
+          const presetId = String(msg.presetId || '');
+          const configs = this.storage.getMcpConfigs();
+          const target = configs.find((c) => c.id === serverId);
+          if (target && Array.isArray(target.presets)) {
+            target.presets = target.presets.filter((p) => p.id !== presetId);
+            this.storage.setMcpConfigs(configs);
+            await this.postState();
+          }
+          break;
+        }
+
         case 'saveMcpServer': {
           const cfg = msg.config as McpServerConfig;
           if (cfg && cfg.id && cfg.command) {
+            if (/^(?:ws|workspace)$/i.test(cfg.id.trim())) {
+              throw new Error(
+                'ID serwera "ws" / "workspace" jest zarezerwowane dla wbudowanych narzędzi projektu. Wybierz inne ID.'
+              );
+            }
             this.storage.upsertMcpConfig(cfg);
             this.mcpManager.syncConfigs(this.storage.getMcpConfigs());
             await this.postState();
@@ -801,13 +1047,17 @@ export class PrismChatController {
         }
 
         case 'insertCode':
-          await this.insertCodeInEditor(String(msg.code || ''));
+          await insertCodeIntoEditor(
+            this.getTargetEditor(),
+            String(msg.code || '')
+          );
           break;
 
         case 'diffCode':
-          await this.previewCodeDiff(
-            String(msg.code || ''),
-            msg.language ? String(msg.language) : undefined
+          await previewAndApplyCodeDiff(
+            this.getTargetEditor(),
+            this.diffProvider,
+            String(msg.code || '')
           );
           break;
 
@@ -821,11 +1071,39 @@ export class PrismChatController {
         }
 
         case 'compactSession':
-          await this.compactActiveSession();
+          await this.compactActiveSession(
+            typeof msg.focus === 'string' && msg.focus.trim()
+              ? msg.focus.trim()
+              : undefined
+          );
           break;
 
+        case 'updateCompactionSummary': {
+          const s = this.storage.getActiveSession();
+          const target = s.messages.find(
+            (m) => m.id === msg.messageId && m.isCompactionSummary
+          );
+          if (target) {
+            const nextContent = String(msg.content || '').trim();
+            if (nextContent) {
+              target.content = nextContent;
+              if (target.compactionMeta) {
+                const keptTokens = s.messages
+                  .slice(s.messages.indexOf(target) + 1)
+                  .reduce((sum, m) => sum + estimateSingleMessageTokens(m), 0);
+                target.compactionMeta.afterTokens =
+                  estimateTokens(nextContent) + keptTokens;
+              }
+              s.updatedAt = Date.now();
+              this.storage.save();
+              await this.postState();
+            }
+          }
+          break;
+        }
+
         case 'exportMarkdown':
-          await this.exportActiveSessionToMarkdown();
+          await exportSessionToMarkdown(this.storage.getActiveSession());
           break;
 
         case 'quickBlenderSnapshot':
@@ -846,7 +1124,7 @@ export class PrismChatController {
 
         case 'searchWorkspaceFiles': {
           const query = String(msg.query || '');
-          const files = findWorkspaceFiles(query, 16);
+          const files = findWorkspaceMentions(query, 18);
           this.panel?.webview.postMessage({
             type: 'mentionResults',
             query,
@@ -857,7 +1135,7 @@ export class PrismChatController {
 
         case 'attachWorkspaceFile': {
           const relPath = String(msg.path || '');
-          const att = readWorkspaceFileAttachment(relPath);
+          const att = await resolveWorkspaceMentionAttachment(relPath);
           this.panel?.webview.postMessage({
             type: 'addAttachment',
             attachment: att,
@@ -909,12 +1187,38 @@ export class PrismChatController {
         }
 
         case 'saveToObsidian': {
-          await this.saveSessionToObsidian(
-            String(msg.folder || ''),
-            String(msg.title || ''),
-            String(msg.mode || 'summary') as 'summary' | 'full',
-            String(msg.tags || 'notatka, ai')
-          );
+          await saveSessionToObsidianFile({
+            storage: this.storage,
+            session: this.storage.getActiveSession(),
+            folder: String(msg.folder || ''),
+            title: String(msg.title || ''),
+            mode: String(msg.mode || 'summary') as 'summary' | 'full',
+            tagsRaw: String(msg.tags || 'notatka, ai'),
+            isGenerating: this.isGenerating,
+            postToast: (text, level = 'info') => {
+              this.panel?.webview.postMessage({ type: 'toast', level, text });
+            },
+            refreshState: () => this.postState(),
+          });
+          break;
+        }
+
+        case 'toggleVoice':
+          await this.toggleVoice();
+          break;
+
+        case 'cancelVoice':
+          this.sttManager.cancel();
+          this.panel?.webview.postMessage({
+            type: 'toast',
+            level: 'info',
+            text: 'Anulowano nagrywanie / transkrypcję.',
+          });
+          break;
+
+        case 'saveSttSettings': {
+          this.storage.setSttSettings(msg.settings as Partial<SttSettings>);
+          await this.postState();
           break;
         }
       }
@@ -928,125 +1232,26 @@ export class PrismChatController {
   }
 
   private importFromCline(): number {
-    const home = os.homedir();
-    const candidates = [
-      path.join(home, '.cline', 'data', 'settings', 'cline_mcp_settings.json'),
-      path.join(
-        process.env.APPDATA || '',
-        'Code',
-        'User',
-        'globalStorage',
-        'saoudrizwan.claude-dev',
-        'settings',
-        'cline_mcp_settings.json'
-      ),
-    ];
-    let count = 0;
+    const discovered = readClineMcpConfigs(true);
+    if (discovered.length === 0) return 0;
+
     const existing = this.storage.getMcpConfigs();
-    for (const file of candidates) {
-      if (!file || !fs.existsSync(file)) continue;
-      try {
-        const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-        const servers = parsed?.mcpServers || {};
-        for (const [id, cfg] of Object.entries<any>(servers)) {
-          if (!cfg?.command) continue;
-          const idx = existing.findIndex((c) => c.id === id);
-          const next: McpServerConfig = {
-            id,
-            command: String(cfg.command),
-            args: Array.isArray(cfg.args) ? cfg.args.map(String) : [],
-            env: cfg.env && typeof cfg.env === 'object' ? cfg.env : undefined,
-            cwd: cfg.cwd ? String(cfg.cwd) : undefined,
-            enabled: idx >= 0 ? existing[idx].enabled : true,
-            enabledTools: idx >= 0 ? existing[idx].enabledTools : null,
-            timeoutSeconds: typeof cfg.timeout === 'number' ? cfg.timeout : 180,
-          };
-          if (idx >= 0) existing[idx] = next;
-          else existing.push(next);
-          count++;
-        }
-      } catch {
-        // ignore
-      }
-    }
-    if (count > 0) {
-      this.storage.setMcpConfigs(existing);
-      this.mcpManager.syncConfigs(existing);
-    }
-    return count;
-  }
-
-  private async insertCodeInEditor(code: string): Promise<void> {
-    const ed = this.getTargetEditor();
-    if (!ed) {
-      const doc = await vscode.workspace.openTextDocument({ content: code });
-      await vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
-      return;
-    }
-    await ed.edit((editBuilder) => {
-      if (!ed.selection.isEmpty) {
-        editBuilder.replace(ed.selection, code);
+    for (const next of discovered) {
+      const idx = existing.findIndex((c) => c.id === next.id);
+      if (idx >= 0) {
+        existing[idx] = {
+          ...next,
+          enabled: existing[idx].enabled,
+          enabledTools: existing[idx].enabledTools,
+          presets: existing[idx].presets,
+        };
       } else {
-        editBuilder.insert(ed.selection.active, code);
+        existing.push(next);
       }
-    });
-    await vscode.window.showTextDocument(ed.document, ed.viewColumn);
-  }
-
-  private async previewCodeDiff(code: string, _language?: string): Promise<void> {
-    const ed = this.getTargetEditor();
-    if (!ed) {
-      vscode.window.showWarningMessage(
-        'Otwórz plik w edytorze, aby porównać zmiany (Diff).'
-      );
-      return;
     }
-
-    const originalDoc = ed.document;
-    const originalText = originalDoc.getText();
-    let proposedText = code;
-    let modeLabel = 'cały plik';
-
-    if (!ed.selection.isEmpty) {
-      const startOffset = originalDoc.offsetAt(ed.selection.start);
-      const endOffset = originalDoc.offsetAt(ed.selection.end);
-      proposedText =
-        originalText.slice(0, startOffset) +
-        code +
-        originalText.slice(endOffset);
-      modeLabel = `linie ${ed.selection.start.line + 1}-${ed.selection.end.line + 1}`;
-    }
-
-    const fileName = path.basename(originalDoc.fileName || 'untitled');
-    const previewUri = vscode.Uri.parse(
-      `${PrismDiffProvider.scheme}:/${Date.now()}/${encodeURIComponent(fileName)}`
-    );
-    this.diffProvider.setContent(previewUri, proposedText);
-
-    await vscode.commands.executeCommand(
-      'vscode.diff',
-      originalDoc.uri,
-      previewUri,
-      `Blok-Chat Diff: ${fileName} (${modeLabel})`,
-      { preview: true, viewColumn: vscode.ViewColumn.Beside }
-    );
-
-    const choice = await vscode.window.showInformationMessage(
-      `Zastosować podglądaną zmianę w ${fileName} (${modeLabel})?`,
-      'Zastosuj zmianę',
-      'Anuluj'
-    );
-
-    if (choice === 'Zastosuj zmianę') {
-      const fullRange = new vscode.Range(
-        originalDoc.positionAt(0),
-        originalDoc.positionAt(originalText.length)
-      );
-      const edit = new vscode.WorkspaceEdit();
-      edit.replace(originalDoc.uri, fullRange, proposedText);
-      await vscode.workspace.applyEdit(edit);
-      await vscode.window.showTextDocument(originalDoc, ed.viewColumn);
-    }
+    this.storage.setMcpConfigs(existing);
+    this.mcpManager.syncConfigs(existing);
+    return discovered.length;
   }
 
   private async captureQuickBlenderSnapshot(): Promise<void> {
@@ -1083,6 +1288,36 @@ export class PrismChatController {
         });
         return;
       }
+
+      // Persist render to media/ immediately and remove temporary duplicate from renders/
+      for (const img of images) {
+        this.storage.ensureImageExternalized(img);
+      }
+      try {
+        if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+      } catch {
+        // ignore
+      }
+
+      if (this.isGenerating) {
+        // Do NOT mutate session.messages behind the actively streaming assistantMsg!
+        // Attach the render to the composer draft instead.
+        if (this.panel) {
+          for (const img of images) {
+            this.panel.webview.postMessage({
+              type: 'addImageAttachment',
+              image: this.toWebviewImage(this.panel.webview, img),
+            });
+          }
+          this.panel.webview.postMessage({
+            type: 'toast',
+            level: 'info',
+            text: 'Dodano render z Blendera do pola wiadomości (trwa generowanie odpowiedzi).',
+          });
+        }
+        return;
+      }
+
       const session = this.storage.getActiveSession();
       session.messages.push({
         id: `msg-${Date.now()}`,
@@ -1103,137 +1338,42 @@ export class PrismChatController {
     }
   }
 
-  private async exportActiveSessionToMarkdown(): Promise<void> {
-    const session = this.storage.getActiveSession();
-    const lines: string[] = [
-      `# ${session.title}`,
-      '',
-      `> Eksport z Blok-Chat (${new Date().toLocaleString('pl-PL')})`,
-      '',
-    ];
-    for (const m of session.messages) {
-      lines.push(m.role === 'user' ? '## Użytkownik' : '## Asystent');
-      lines.push('');
-      if (m.thinking) {
-        lines.push('<details><summary>Thinking</summary>');
-        lines.push('');
-        lines.push(m.thinking);
-        lines.push('');
-        lines.push('</details>');
-        lines.push('');
+  private async cancelActiveGenerationAndWait(): Promise<void> {
+    if (this.approvalResolver) {
+      const resolve = this.approvalResolver;
+      this.approvalResolver = null;
+      this.pendingApproval = null;
+      resolve({ approved: false, reason: 'Zatrzymano generowanie.' });
+    }
+    this.abortController?.abort();
+    if (this.activeGenerationPromise) {
+      try {
+        await this.activeGenerationPromise;
+      } catch {
+        // ignore
       }
-      lines.push(m.content || '');
-      lines.push('');
-    }
-    const doc = await vscode.workspace.openTextDocument({
-      content: lines.join('\n'),
-      language: 'markdown',
-    });
-    await vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
-  }
-
-  private async saveSessionToObsidian(
-    folder: string,
-    title: string,
-    mode: 'summary' | 'full',
-    tagsRaw: string
-  ): Promise<void> {
-    const cleanDir = folder.trim();
-    if (!cleanDir) {
-      throw new Error('Podaj ścieżkę folderu w vaultcie Obsidiana.');
-    }
-    this.storage.setObsidianExportDir(cleanDir);
-    fs.mkdirSync(cleanDir, { recursive: true });
-
-    const session = this.storage.getActiveSession();
-    const safeTitle = (title.trim() || session.title || 'Notatka z Blok-Chat')
-      .replace(/[<>:"/\\|?*]/g, '')
-      .trim()
-      .slice(0, 80);
-    const filePath = path.join(cleanDir, `${safeTitle}.md`);
-    const today = new Date().toISOString().slice(0, 10);
-    const tags = tagsRaw
-      .split(',')
-      .map((t) =>
-        t
-          .trim()
-          .toLowerCase()
-          .replace(/[^a-z0-9_-]/g, '')
-      )
-      .filter(Boolean);
-    if (tags.length === 0) tags.push('notatka');
-
-    let bodyMd = '';
-    if (mode === 'summary' && session.messages.length > 0 && !this.isGenerating) {
-      this.panel?.webview.postMessage({
-        type: 'toast',
-        level: 'info',
-        text: 'Generuję zwięzłą notatkę do Obsidiana...',
-      });
-      const { provider, model } = this.storage.resolveModelAndProvider(
-        session.modelKey
-      );
-      const apiKey = await this.storage.getProviderApiKey(provider);
-      const transcript = session.messages
-        .map((m) => `[${m.role.toUpperCase()}]: ${m.content}`)
-        .join('\n\n')
-        .slice(0, 32_000);
-
-      const res = await streamLlmTurn({
-        provider,
-        model,
-        sampling: this.storage.getSampling(),
-        apiKey,
-        systemPrompt:
-          'Zamień poniższą rozmowę na zwięzłą, konkretną notatkę Markdown po polsku do Obsidiana. Zacznij od callouta `> [!abstract] W skrócie`, następnie użyj nagłówków od `##` (`## Najważniejsze`, szczegóły/decyzje/komendy w backtickach) i na końcu `## Powiązane` z `[[Projekty]]`. Nie dodawaj YAML frontmattera (dodamy go automatycznie) ani żadnych kluczy API/haseł.',
-        turns: [{ role: 'user', content: transcript }],
-        tools: [],
-        signal: AbortSignal.timeout(90_000),
-        callbacks: { onThinkingDelta: () => {}, onTextDelta: () => {} },
-      });
-      bodyMd = res.text.trim();
-    } else {
-      bodyMd = session.messages
-        .map(
-          (m) =>
-            `## ${m.role === 'user' ? 'Użytkownik' : 'Asystent'}\n\n${m.content || ''}`
-        )
-        .join('\n\n');
-    }
-
-    const fullContent = `---
-tags:
-${tags.map((t) => `  - ${t}`).join('\n')}
-aliases: []
-created: ${today}
-updated: ${today}
----
-
-# ${safeTitle}
-
-${bodyMd}
-`;
-
-    fs.writeFileSync(filePath, fullContent, 'utf8');
-    await this.postState();
-    this.panel?.webview.postMessage({
-      type: 'toast',
-      level: 'info',
-      text: `Zapisano w Obsidianie: ${safeTitle}.md`,
-    });
-    const choice = await vscode.window.showInformationMessage(
-      `Zapisano notatkę w Obsidianie: ${safeTitle}.md`,
-      'Otwórz plik'
-    );
-    if (choice === 'Otwórz plik') {
-      await openWorkspaceFileInEditor(filePath);
     }
   }
 
-  private async compactActiveSession(): Promise<void> {
+  private async compactActiveSession(focusInstruction?: string): Promise<void> {
+    if (this.isGenerating || this.activeGenerationPromise) return;
+    const runPromise = this.doCompactActiveSession(focusInstruction);
+    this.activeGenerationPromise = runPromise;
+    try {
+      await runPromise;
+    } finally {
+      if (this.activeGenerationPromise === runPromise) {
+        this.activeGenerationPromise = null;
+      }
+    }
+  }
+
+  private async doCompactActiveSession(focusInstruction?: string): Promise<void> {
     if (this.isGenerating) return;
     const session = this.storage.getActiveSession();
-    if (session.messages.length < 2) {
+    const activeWindow = getActiveMessagesWindow(session.messages);
+    const nonSummaryCount = activeWindow.filter((m) => !m.isCompactionSummary).length;
+    if (nonSummaryCount < 2) {
       this.panel?.webview.postMessage({
         type: 'toast',
         level: 'info',
@@ -1242,34 +1382,59 @@ ${bodyMd}
       return;
     }
 
+    const plan = planCompactionSplit(session.messages);
+    if (plan.toCompact.length === 0) {
+      this.panel?.webview.postMessage({
+        type: 'toast',
+        level: 'info',
+        text: 'Brak starszych wiadomości do skompresowania.',
+      });
+      return;
+    }
+
     const { provider, model } = this.storage.resolveModelAndProvider(
       session.modelKey
     );
     const apiKey = await this.storage.getProviderApiKey(provider);
+    const { transcript, touchedFiles } = buildCompactionTranscript(
+      plan.toCompact,
+      model.contextWindow || 131072
+    );
 
     this.isGenerating = true;
     this.abortController = new AbortController();
+    this.liveStatus = {
+      messageId: 'compacting',
+      text: `Kompresuję pamięć sesji (${plan.toCompact.length} wiad., ${touchedFiles.length} plików)...`,
+      phase: 'thinking',
+      startedAt: Date.now(),
+    };
+    this.panel?.webview.postMessage({
+      type: 'toast',
+      level: 'info',
+      text: `Kompresuję rozmowę (${plan.toCompact.length} wiad., ${touchedFiles.length} plików${plan.keptTail.length > 0 ? `, zachowuję ${plan.keptTail.length} ostatnich` : ''})...`,
+    });
     await this.postState();
 
     try {
-      const transcript = session.messages
-        .map(
-          (m) =>
-            `[${m.role.toUpperCase()}]: ${m.content}${
-              m.toolCalls?.length
-                ? `\n(Narzędzia: ${m.toolCalls.map((t) => t.toolName).join(', ')})`
-                : ''
-            }`
-        )
-        .join('\n\n');
+      const baseSampling = this.storage.getSampling();
+      // Keep local compaction crisp, factual, and fast
+      const compactSampling =
+        provider.id === 'local'
+          ? {
+              ...baseSampling,
+              temperature: Math.min(baseSampling.temperature, 0.3),
+              thinkingLevel:
+                baseSampling.thinkingLevel === 'off' ? ('off' as const) : ('low' as const),
+            }
+          : baseSampling;
 
       const res = await streamLlmTurn({
         provider,
         model,
-        sampling: this.storage.getSampling(),
+        sampling: compactSampling,
         apiKey,
-        systemPrompt:
-          'Streść poniższą rozmowę technicznie i zwięźle po polsku, zachowując wszystkie kluczowe decyzje, ścieżki plików, nazwy obiektów, stan kodu/sceny i otwarte zadania. Bez wstępów.',
+        systemPrompt: buildCompactionSystemPrompt(focusInstruction),
         turns: [{ role: 'user', content: transcript }],
         tools: [],
         signal: this.abortController.signal,
@@ -1278,6 +1443,11 @@ ${bodyMd}
           onTextDelta: () => {},
         },
       });
+
+      const summaryText = res.text.trim();
+      if (!summaryText) {
+        throw new Error('Model zwrócił puste podsumowanie kompresji.');
+      }
 
       const now = Date.now();
       const compactCost = estimateCostUsd(
@@ -1300,29 +1470,58 @@ ${bodyMd}
         res.rateLimit
       );
 
-      session.messages = [
-        {
-          id: `compact-${now}`,
-          role: 'assistant',
-          content: `**Skompresowane podsumowanie poprzedniej rozmowy:**\n\n${res.text.trim()}`,
-          stats: {
-            inputTokens: res.inputTokens,
-            outputTokens: res.outputTokens,
-            totalTokens: res.inputTokens + res.outputTokens,
-            estimated: res.estimatedUsage,
-            totalMs: res.totalMs,
-            costUsd: compactCost,
-            modelName: model.name,
-          },
-          timestamp: now,
+      const keptTokens = plan.keptTail.reduce(
+        (sum, m) => sum + estimateSingleMessageTokens(m),
+        0
+      );
+      const afterTokens = estimateTokens(summaryText) + keptTokens;
+      const compactedRealCount = plan.toCompact.filter(
+        (m) => !m.isCompactionSummary
+      ).length;
+
+      const compactionMsg: ChatMessage = {
+        id: `compact-${now}`,
+        role: 'assistant',
+        content: summaryText,
+        isCompactionSummary: true,
+        compactionMeta: {
+          beforeTokens: plan.beforeTokens,
+          afterTokens,
+          compactedMessagesCount: compactedRealCount,
+          keptRecentMessagesCount: plan.keptTail.length,
+          touchedFiles,
+          focusInstruction,
         },
-      ];
+        stats: {
+          inputTokens: res.inputTokens,
+          outputTokens: res.outputTokens,
+          totalTokens: res.inputTokens + res.outputTokens,
+          estimated: res.estimatedUsage,
+          totalMs: res.totalMs,
+          costUsd: compactCost,
+          modelName: model.name,
+        },
+        timestamp: now,
+      };
+
+      // Non-destructive archival: keep old messages above the compaction boundary
+      // for visual reference/copying while ONLY sending from compactionMsg onward to the LLM!
+      const archivedPrefix = session.messages.slice(0, plan.splitIndexInSession);
+      session.messages = [...archivedPrefix, compactionMsg, ...plan.keptTail];
       session.updatedAt = now;
       this.storage.save();
+
+      const savedPct =
+        plan.beforeTokens > 0
+          ? Math.max(
+              0,
+              Math.round((1 - afterTokens / plan.beforeTokens) * 100)
+            )
+          : 0;
       this.panel?.webview.postMessage({
         type: 'toast',
         level: 'info',
-        text: 'Rozmowa skompresowana — kontekst zwolniony.',
+        text: `Skompresowano: ~${Math.round(plan.beforeTokens / 100) / 10}k → ~${Math.round(afterTokens / 100) / 10}k tok (-${savedPct}%)${plan.keptTail.length > 0 ? ` · zachowano ${plan.keptTail.length} ostatnich wiad.` : ''}.`,
       });
     } catch (err: any) {
       this.panel?.webview.postMessage({
@@ -1344,9 +1543,7 @@ ${bodyMd}
     messageId: string,
     newText: string
   ): Promise<void> {
-    if (this.isGenerating) {
-      this.abortController?.abort();
-    }
+    await this.cancelActiveGenerationAndWait();
     const session = this.storage.getActiveSession();
     const idx = session.messages.findIndex((m) => m.id === messageId);
     if (idx === -1) return;
@@ -1361,9 +1558,7 @@ ${bodyMd}
   }
 
   private async handleRegenerate(assistantMessageId: string): Promise<void> {
-    if (this.isGenerating) {
-      this.abortController?.abort();
-    }
+    await this.cancelActiveGenerationAndWait();
     const session = this.storage.getActiveSession();
     const idx = session.messages.findIndex((m) => m.id === assistantMessageId);
     if (idx <= 0) return;
@@ -1378,11 +1573,15 @@ ${bodyMd}
     attachments: ContextAttachment[]
   ): Promise<void> {
     if (this.isGenerating) return;
+    const hydratedImages = this.storage.rehydrateIncomingImages(images);
     const trimmed = text.trim();
-    if (!trimmed && images.length === 0 && attachments.length === 0) return;
+    if (!trimmed && hydratedImages.length === 0 && attachments.length === 0) {
+      return;
+    }
 
-    if (trimmed === '/compact') {
-      await this.compactActiveSession();
+    if (trimmed === '/compact' || trimmed.startsWith('/compact ')) {
+      const focus = trimmed.slice('/compact'.length).trim() || undefined;
+      await this.compactActiveSession(focus);
       return;
     }
     if (trimmed === '/clear') {
@@ -1397,7 +1596,7 @@ ${bodyMd}
       id: `user-${now}-${Math.random().toString(36).slice(2, 6)}`,
       role: 'user',
       content: trimmed,
-      images: images.length > 0 ? images : undefined,
+      images: hydratedImages.length > 0 ? hydratedImages : undefined,
       attachments: attachments.length > 0 ? attachments : undefined,
       timestamp: now,
     };
@@ -1407,8 +1606,8 @@ ${bodyMd}
         session.title = trimmed.replace(/\s+/g, ' ').slice(0, 48);
       } else if (attachments.length > 0) {
         session.title = `Plik: ${attachments[0].label}`.slice(0, 48);
-      } else if (images.length > 0) {
-        session.title = `Obraz: ${images[0].name}`.slice(0, 48);
+      } else if (hydratedImages.length > 0) {
+        session.title = `Obraz: ${hydratedImages[0].name}`.slice(0, 48);
       }
     }
 
@@ -1419,92 +1618,22 @@ ${bodyMd}
     await this.generateAssistantResponse(session);
   }
 
-  private formatUserTurnText(msg: ChatMessage): string {
-    const parts: string[] = [];
-    if (msg.attachments && msg.attachments.length > 0) {
-      for (const att of msg.attachments) {
-        const lang = att.language || '';
-        parts.push(
-          `[Załącznik (${att.kind}): ${att.label}]\n\`\`\`${lang}\n${att.content}\n\`\`\``
-        );
-      }
-    }
-    if (msg.content) parts.push(msg.content);
-    return parts.join('\n\n');
-  }
-
-  private buildConversationTurns(session: ChatSession): LlmConversationTurn[] {
-    const rawTurns: LlmConversationTurn[] = [];
-    for (const m of session.messages) {
-      if (m.role === 'user') {
-        const text = this.formatUserTurnText(m);
-        if (!text && (!m.images || m.images.length === 0)) continue;
-        rawTurns.push({
-          role: 'user',
-          content: text || '(załączono obraz)',
-          images: m.images,
-        });
-      } else {
-        const hasTools = Boolean(m.toolCalls && m.toolCalls.length > 0);
-        const hasText = Boolean(m.content && m.content.trim());
-        if (!hasTools && !hasText) continue;
-
-        if (hasTools && m.toolCalls) {
-          // Emit real structured tool_calls + tool result turns (NEVER fake "[Narzędzie ...]" text
-          // inside assistant content, which causes local models to hallucinate tool runs in plain text!)
-          rawTurns.push({
-            role: 'assistant',
-            content: '',
-            toolCalls: m.toolCalls.map((tc, i) => ({
-              id: tc.id || `hist_${m.id}_${i}`,
-              name: tc.qualifiedName || tc.toolName,
-              args: tc.args || {},
-            })),
-          });
-          for (let i = 0; i < m.toolCalls.length; i++) {
-            const tc = m.toolCalls[i];
-            const outText =
-              tc.status === 'error' || tc.status === 'rejected'
-                ? `ERROR: ${tc.error || 'failed'}`
-                : (tc.resultText || 'ok').slice(0, 1500);
-            rawTurns.push({
-              role: 'tool',
-              toolCallId: tc.id || `hist_${m.id}_${i}`,
-              toolName: tc.qualifiedName || tc.toolName,
-              content: outText,
-            });
-          }
-        }
-        if (hasText) {
-          rawTurns.push({ role: 'assistant', content: m.content });
-        }
-      }
-    }
-
-    // Normalize adjacent same-role plain text turns so strict Jinja/Anthropic/Gemini
-    // templates never break on consecutive user/user or assistant/assistant messages
-    const normalized: LlmConversationTurn[] = [];
-    for (const t of rawTurns) {
-      const prev = normalized[normalized.length - 1];
-      if (
-        prev &&
-        prev.role === t.role &&
-        t.role !== 'tool' &&
-        !prev.toolCalls &&
-        !t.toolCalls
-      ) {
-        prev.content = [prev.content, t.content].filter(Boolean).join('\n\n');
-        if (t.images && t.images.length > 0) {
-          prev.images = [...(prev.images || []), ...t.images];
-        }
-      } else {
-        normalized.push(t);
-      }
-    }
-    return normalized;
-  }
-
   private async generateAssistantResponse(session: ChatSession): Promise<void> {
+    if (this.isGenerating || this.activeGenerationPromise) return;
+    const runPromise = this.doGenerateAssistantResponse(session);
+    this.activeGenerationPromise = runPromise;
+    try {
+      await runPromise;
+    } finally {
+      if (this.activeGenerationPromise === runPromise) {
+        this.activeGenerationPromise = null;
+      }
+    }
+  }
+
+  private async doGenerateAssistantResponse(
+    session: ChatSession
+  ): Promise<void> {
     const { provider, model } = this.storage.resolveModelAndProvider(
       session.modelKey
     );
@@ -1519,15 +1648,16 @@ ${bodyMd}
       .getMcpConfigs()
       .filter((c) => c.enabled);
     for (const cfg of enabledConfigs) {
-      const st = this.mcpManager.getStates().find((s) => s.id === cfg.id);
-      if (!st || st.status === 'disconnected') {
+      if (!this.mcpManager.isClientConnected(cfg.id)) {
         await this.mcpManager.connectServer(cfg);
       }
     }
 
+    // Deterministic tool order (static workspace tools first, then sorted MCP tools)
+    // maximizes KV-cache prefix reuse on local Strata/llama.cpp and cloud Prompt Caching.
     const activeTools = [
-      ...this.mcpManager.getActiveTools(),
       ...(this.storage.getWorkspaceToolsEnabled() ? getWorkspaceTools() : []),
+      ...this.mcpManager.getActiveTools(),
     ];
     const hasBlenderMcp = activeTools.some((t) => t.serverId === 'blender');
     const rulesInfo = this.storage.getAutoLoadProjectRules()
@@ -1553,7 +1683,7 @@ ${bodyMd}
     const maxIterations =
       vscode.workspace
         .getConfiguration('blokChat')
-        .get<number>('maxToolIterations') || 15;
+        .get<number>('maxToolIterations') || 40;
 
     const assistantMsg: ChatMessage = {
       id: `asst-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1567,7 +1697,7 @@ ${bodyMd}
       timestamp: Date.now(),
     };
 
-    const turns = this.buildConversationTurns(session);
+    const turns = buildConversationTurns(session);
     session.messages.push(assistantMsg);
     session.updatedAt = Date.now();
     this.storage.save();
@@ -1588,12 +1718,20 @@ ${bodyMd}
     };
 
     const emitActivity = () => {
-      this.panel?.webview.postMessage({
+      if (!this.panel) return;
+      const webviewImages = assistantMsg.images?.map((img) =>
+        this.toWebviewImage(this.panel!.webview, img)
+      );
+      const slimTools = assistantMsg.toolCalls?.map((tc) =>
+        tc.images ? { ...tc, images: undefined } : tc
+      );
+      this.panel.webview.postMessage({
         type: 'activityUpdate',
         messageId: assistantMsg.id,
         activityLog: assistantMsg.activityLog,
-        toolCalls: assistantMsg.toolCalls,
-        images: assistantMsg.images,
+        toolCalls: slimTools,
+        images: webviewImages,
+        content: assistantMsg.content,
         liveStatus: this.liveStatus,
       });
     };
@@ -1667,17 +1805,16 @@ ${bodyMd}
     let totalGenerationMs = 0;
 
     try {
+      let hitMaxSteps = false;
       for (let iter = 0; iter < maxIterations; iter++) {
         if (this.abortController.signal.aborted) break;
 
         if (iter > 0 && assistantMsg.thinking) {
           assistantMsg.thinking += '\n\n---\n\n';
         }
-        if (iter > 0 && assistantMsg.content) {
-          assistantMsg.content += '\n\n';
-        }
 
         const stepNum = iter + 1;
+        const contentBeforeIter = assistantMsg.content;
         pushActivity(
           iter === 0
             ? `Łączę się z ${model.name}...`
@@ -1689,6 +1826,7 @@ ${bodyMd}
         let notifiedThink = false;
         let notifiedWrite = false;
         let iterText = '';
+        const thinkingBeforeIter = assistantMsg.thinking || '';
 
         const res = await streamLlmTurn({
           provider,
@@ -1719,6 +1857,21 @@ ${bodyMd}
                 thinkingDelta: delta,
               });
             },
+            onReclassifyTextAsThinking: (recoveredIterThinking) => {
+              notifiedThink = true;
+              notifiedWrite = false;
+              iterText = '';
+              assistantMsg.content = contentBeforeIter;
+              assistantMsg.thinking = thinkingBeforeIter
+                ? `${thinkingBeforeIter}${recoveredIterThinking}`
+                : recoveredIterThinking;
+              this.panel?.webview.postMessage({
+                type: 'streamDelta',
+                messageId: assistantMsg.id,
+                replaceThinking: assistantMsg.thinking,
+                replaceText: assistantMsg.content,
+              });
+            },
             onTextDelta: (delta) => {
               if (!notifiedWrite) {
                 notifiedWrite = true;
@@ -1729,12 +1882,17 @@ ${bodyMd}
                   { replaceConnecting: true }
                 );
               }
+              const isFirstChunkInIter = iterText.length === 0;
               iterText += delta;
-              assistantMsg.content += delta;
+              assistantMsg.content = contentBeforeIter
+                ? `${contentBeforeIter}\n\n${iterText}`
+                : iterText;
+              const ipcDelta =
+                isFirstChunkInIter && contentBeforeIter ? `\n\n${delta}` : delta;
               this.panel?.webview.postMessage({
                 type: 'streamDelta',
                 messageId: assistantMsg.id,
-                textDelta: delta,
+                textDelta: ipcDelta,
               });
             },
           },
@@ -1765,32 +1923,49 @@ ${bodyMd}
         );
 
         if (res.toolCalls.length === 0) {
+          if (
+            !res.text.trim() &&
+            res.stopReason &&
+            /SAFETY|RECITATION|PROHIBITED|BLOCKLIST|MALFORMED_FUNCTION_CALL/i.test(
+              res.stopReason
+            )
+          ) {
+            assistantMsg.error = `Odpowiedź zatrzymana przez model (${res.stopReason}). Spróbuj przeformułować polecenie.`;
+          }
           finishRunningActivities('done');
           emitActivity();
           break;
         }
 
-        // If the model wrote an intermediate status/narration message before calling tools,
-        // log it cleanly into the chronological step feed so it's visible right above the tool calls!
+        // Move intermediate narration text into the chronological Timeline (so it's shown ONCE
+        // in order right above the tools, instead of getting glued together at the bottom!)
         const cleanNote = iterText.trim().replace(/\s+/g, ' ');
+        assistantMsg.content = contentBeforeIter;
         if (cleanNote) {
           finishRunningActivities('done');
-          // Remove redundant "Piszę odpowiedź..." entry if we're replacing it with the actual note
           const log = assistantMsg.activityLog!;
           if (log.length > 0 && log[log.length - 1].phase === 'writing') {
             log.pop();
           }
           pushActivity(
-            cleanNote.slice(0, 220) + (cleanNote.length > 220 ? '…' : ''),
+            cleanNote.slice(0, 260) + (cleanNote.length > 260 ? '…' : ''),
             'note',
             stepNum,
             { status: 'done' }
           );
+        } else {
+          emitActivity();
+        }
+
+        if (iter === maxIterations - 1) {
+          hitMaxSteps = true;
         }
 
         turns.push({
           role: 'assistant',
           content: res.text,
+          thinking: res.thinking || undefined,
+          anthropicThinkingBlocks: res.anthropicThinkingBlocks,
           toolCalls: res.toolCalls,
         });
 
@@ -1814,6 +1989,26 @@ ${bodyMd}
             status: 'running',
           };
           assistantMsg.toolCalls!.push(record);
+
+          if (tc.parseError) {
+            record.status = 'error';
+            record.error = tc.parseError;
+            record.durationMs = 0;
+            pushActivity(
+              `Błąd argumentów JSON: ${record.toolName}`,
+              'tool',
+              stepNum,
+              { toolCallId: tc.id, status: 'error' }
+            );
+            turns.push({
+              role: 'tool',
+              toolCallId: tc.id,
+              toolName: tc.name,
+              content: `ERROR: Tool "${tc.name}" was NOT executed because its JSON arguments were malformed or truncated (${tc.parseError}). Retry with valid JSON or split large payloads into smaller steps.`,
+            });
+            emitActivity();
+            continue;
+          }
 
           let toolActivity: ActivityStep | null = null;
           if (requiresApproval(this.storage.getPermissionMode(), tc.name)) {
@@ -1931,6 +2126,9 @@ ${bodyMd}
               record.durationMs = Date.now() - tcStart;
 
               if (toolResult.images.length > 0) {
+                for (const img of toolResult.images) {
+                  this.storage.ensureImageExternalized(img);
+                }
                 assistantMsg.images!.push(...toolResult.images);
               }
 
@@ -1962,12 +2160,30 @@ ${bodyMd}
           emitActivity();
         }
       }
+
+      if (this.abortController.signal.aborted) {
+        if (!assistantMsg.content.includes('*(Zatrzymano)*')) {
+          assistantMsg.content += assistantMsg.content
+            ? '\n\n*(Zatrzymano)*'
+            : '*(Zatrzymano)*';
+        }
+      } else if (hitMaxSteps) {
+        assistantMsg.reachedMaxSteps = maxIterations;
+        pushActivity(
+          `Osiągnięto limit ${maxIterations} kroków — kliknij „Kontynuuj”, aby dokończyć zadanie.`,
+          'note',
+          maxIterations,
+          { status: 'done' }
+        );
+      }
     } catch (err: any) {
       finishRunningActivities('error');
       if (err?.name === 'AbortError' || this.abortController?.signal.aborted) {
-        assistantMsg.content += assistantMsg.content
-          ? '\n\n*(Zatrzymano)*'
-          : '*(Zatrzymano)*';
+        if (!assistantMsg.content.includes('*(Zatrzymano)*')) {
+          assistantMsg.content += assistantMsg.content
+            ? '\n\n*(Zatrzymano)*'
+            : '*(Zatrzymano)*';
+        }
       } else {
         assistantMsg.error = err?.message || String(err);
       }
@@ -2068,63 +2284,8 @@ ${bodyMd}
   }
 }
 
-function describeLiveToolStatus(
-  qualifiedName: string,
-  args: Record<string, unknown>
-): string {
-  const short = qualifiedName.includes('__')
-    ? qualifiedName.split('__').slice(1).join('__')
-    : qualifiedName;
-  const server = qualifiedName.includes('__')
-    ? qualifiedName.split('__')[0]
-    : 'mcp';
-  const p = typeof args?.path === 'string' ? args.path : '';
-
-  switch (qualifiedName) {
-    case 'ws__list_files':
-      return p
-        ? `Przeglądam pliki w ${p}...`
-        : 'Przeglądam strukturę projektu...';
-    case 'ws__read_file':
-      return p ? `Czytam plik ${p}...` : 'Czytam plik...';
-    case 'ws__search_files':
-      return args?.query
-        ? `Szukam „${String(args.query).slice(0, 40)}” w projekcie...`
-        : 'Przeszukuję pliki projektu...';
-    case 'ws__write_file':
-      return p ? `Zapisuję plik ${p}...` : 'Zapisuję plik...';
-    case 'ws__edit_file':
-      return p ? `Wprowadzam zmiany w ${p}...` : 'Edytuję plik...';
-    case 'ws__delete_file':
-      return p ? `Usuwam plik ${p}...` : 'Usuwam plik...';
-    case 'ws__run_command': {
-      const cmd = String(args?.command || '').trim().split(/\r?\n/)[0].slice(0, 56);
-      return cmd
-        ? `Uruchamiam w terminalu: ${cmd}...`
-        : 'Wykonuję komendę w terminalu...';
-    }
-  }
-
-  if (server === 'blender') {
-    if (short === 'execute_blender_code') return 'Wykonuję skrypt w Blenderze...';
-    if (short === 'render_viewport_to_path' || short === 'render_thumbnail_to_path') {
-      return 'Renderuję podgląd sceny w Blenderze...';
-    }
-    if (short === 'get_objects_summary' || short === 'get_object_detail_summary') {
-      return 'Sprawdzam obiekty na scenie w Blenderze...';
-    }
-    return `Czekam aż Blender zakończy (${short})...`;
-  }
-
-  return `Czekam na odpowiedź z ${server} (${short})...`;
-}
-
 function getNonce(): string {
-  const chars =
-    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  let out = '';
-  for (let i = 0; i < 32; i++) {
-    out += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return out;
+  return crypto.randomBytes(18).toString('base64url');
 }
+
+export { PrismChatController as BlokChatController };

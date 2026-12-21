@@ -16,11 +16,15 @@ Lekka, szybka wtyczka AI do **Visual Studio Code**, działająca jako normalna k
 - **Parametry generowania tylko dla modeli lokalnych** — suwaki `Temperature`, `Top-p`, `Top-k` oraz `Max output tokens` (puste = `MAX`, bez sztucznego ucinania). Płatne API działają na swoich natywnych ustawieniach domyślnych.
 - **Opcjonalny tryb Agenta (`Pliki i Terminal`) + 3 poziomy permisji:**
   - 7 lekkich narzędzi projektu (`list_files`, `read_file`, `search_files`, `write_file`, `edit_file`, `delete_file`, `run_command`), wyłączane jednym kliknięciem (0 tokenów narzutu w trybie czystego czatu).
+  - Respektowanie otwartych (niezapisanych) buforów w edytorze VS Code, 3-stopniowy matcher edycji w `ws__edit_file` (odporny na białe znaki i przesunięcia wcięć) oraz ochrona przed ucieczką przez symlinki/NTFS Junction.
   - Permisje: **Pytaj o wszystko**, **Tylko ważne** *(domyślny)*, **Bypass (Auto)**.
   - **Checkpointy („Cofnij zmiany”)** — 1 kliknięciem przywracasz pliki sprzed odpowiedzi modelu.
   - **Pionowa oś kroków (Timeline)** — kolejne kroki, komentarze modelu, kolorowy inline Diff i klikalne ścieżki plików układają się chronologicznie jeden pod drugim.
-- **Serwery MCP (Blender, Roblox Studio i inne)** — przełączanie całych serwerów oraz pojedynczych narzędzi (oszczędność tokenów), import z Cline, podgląd renderów z Blendera w **Lightboxie** z **suwakiem porównania Przed / Po** oraz przycisk `Blender` (0 tokenów, `render_viewport_to_path`).
-- **Komfort kodowania** — wzmianki `@plik`, załączanie zaznaczenia (`Ctrl + Shift + K`), aktywnego pliku, błędów (*Problems*), wklejanie zrzutów ekranu (`Ctrl + V`), kolejka wiadomości (Queue), auto-wczytywanie `.blokrules` / `BLOK.md` / `CLAUDE.md`, `Kopiuj / Wstaw / Diff / Nowy plik`, kompresja rozmowy (`/compact`), eksport do Markdown i **Obsidiana**.
+- **Serwery MCP (Blender, Roblox Studio i inne)** — przełączanie całych serwerów oraz pojedynczych narzędzi, gotowe i własne **presety narzędzi MCP** (Blender: *Podstawowe / Modelowanie / Shading & Render*; Roblox: *Explorer & Luau / Tylko odczyt* + `+ Zapisz preset`), import z Cline, obsługa `.cmd`/`.bat` na Windowsie (`npx`, `uvx`), podgląd renderów z Blendera w **Lightboxie** z **suwakiem porównania Przed / Po** oraz przycisk `Blender` (0 tokenów, `render_viewport_to_path`).
+- **Oszczędność tokenów i szybkie API** — **Tool Output Folding** (automatyczne składanie starszych wyników narzędzi poza gorącym ogonem bez wywoływania LLM), **Anthropic Prompt Caching** (`cache_control: ephemeral`), sanityzacja schematów FastMCP dla Google Gemini, odzyskiwanie prefillowanego `<think>` dla lokalnego Qwena oraz lekkie URI `vscode-webview-resource:` zamiast base64 w Webview.
+- **Lokalne rozpoznawanie mowy (Speech-to-Text, 0 MB VRAM)** — przycisk mikrofonu obok `Wyślij` lub skrót `Ctrl + Shift + M`. Nagrywa natywnie przez Windows (`winmm.dll`, bez `ffmpeg`), transkrybuje lokalnie na CPU przez `uv` + `faster-whisper` (`base` / `small` / `medium` / `large-v3-turbo`, język `PL` / `EN` / `Auto`) i natychmiast zamyka proces po zakończeniu — zero procesów w tle, zero zużycia VRAM.
+- **Prawdziwa kompresja kontekstu (`/compact` i `/compact <wskazówka>`)** — analizuje załączniki, dotknięte pliki, diffy edycji i wyniki narzędzi, buduje ustrukturyzowany 5-sekcyjny handover pamięci sesji, zachowuje ostatnie 2 tury („gorący ogon”), zostawia starsze wiadomości w zwijanym archiwum nad linią podziału i pozwala ręcznie edytować zapisaną pamięć.
+- **Komfort kodowania** — wzmianki `@plik`, **`@folder/`** i **`@git-diff`**, załączanie zaznaczenia (`Ctrl + Shift + K`), aktywnego pliku, błędów (*Problems*), wklejanie zrzutów ekranu (`Ctrl + V`), osobny **`Prompt czatu`** na dolnym pasku (niezależny od globalnego), kolejka wiadomości (Queue), auto-wczytywanie `.blokrules` / `BLOK.md` / `CLAUDE.md`, bezpieczny `Diff` (ostrzeżenie przed nadpisaniem ręcznych zmian), `Kopiuj / Wstaw / Nowy plik`, eksport do Markdown i **Obsidiana**.
 - **Pancerna historia rozmów i statystyki** — osobny plik na każdy czat (`sessions/`), obrazy zapisywane binarnie w `media/`, zapis atomowy, statystyki per odpowiedź (`in/out/tok`, `TTFT`, `tok/s`, `$`) oraz zużycie `5h` i `7d` z rozbiciem per model.
 
 ---
@@ -35,7 +39,7 @@ Lekka, szybka wtyczka AI do **Visual Studio Code**, działająca jako normalna k
 2. Zainstaluj go w VS Code jednym z dwóch sposobów:
    - **Przez terminal (PowerShell / Bash):**
      ```bash
-     code --install-extension blok-chat-1.3.3.vsix
+     code --install-extension blok-chat-1.7.0.vsix
      ```
    - **Przez interfejs VS Code:**
      1. Otwórz zakładkę **Extensions** (`Ctrl + Shift + X`).
@@ -98,9 +102,10 @@ Lekka, szybka wtyczka AI do **Visual Studio Code**, działająca jako normalna k
 | `Ctrl + Shift + L` | Otwórz Blok-Chat jako kartę na środku edytora |
 | `Ctrl + Alt + L` | Otwórz Blok-Chat obok aktywnego kodu (Split) |
 | `Ctrl + Shift + K` | Wyślij zaznaczony fragment kodu do czatu |
-| `@plik` (w polu czatu) | Szybkie wyszukiwanie i załączanie pliku z projektu |
+| `Ctrl + Shift + M` | Rozpocznij / zakończ dyktowanie głosowe (lokalny Speech-to-Text) |
+| `@plik`, `@folder/`, `@git-diff` | Szybkie załączanie pliku, drzewa katalogu lub bieżącego `git status + git diff` |
 | `Ctrl + V` (w polu czatu) | Wklej zrzut ekranu jako załącznik obrazu |
-| `/compact` | Skompresuj długą rozmowę do podsumowania |
+| `/compact [wskazówka]` | Skompresuj starszą historię do 5-sekcyjnego handoveru (z zachowaniem ostatnich tur i archiwum) |
 | `/clear` | Rozpocznij nową rozmowę |
 
 ---

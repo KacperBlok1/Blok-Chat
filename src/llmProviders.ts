@@ -24,15 +24,23 @@ function thinkingBudgetForLevel(level: ThinkingLevel): number {
   }
 }
 
+export type AnthropicThinkingBlock =
+  | { type: 'thinking'; thinking: string; signature: string }
+  | { type: 'redacted_thinking'; data: string };
+
 export interface LlmToolCall {
   id: string;
   name: string;
   args: Record<string, unknown>;
+  parseError?: string;
+  thoughtSignature?: string;
 }
 
 export interface LlmConversationTurn {
   role: 'user' | 'assistant' | 'tool';
   content: string;
+  thinking?: string;
+  anthropicThinkingBlocks?: AnthropicThinkingBlock[];
   images?: ImageAttachment[];
   toolCalls?: LlmToolCall[];
   toolCallId?: string;
@@ -42,11 +50,18 @@ export interface LlmConversationTurn {
 export interface StreamCallbacks {
   onThinkingDelta: (delta: string) => void;
   onTextDelta: (delta: string) => void;
+  /**
+   * Fired when a server template pre-filled `<think>` in the prompt so the stream
+   * started without `<think>` and later emitted a standalone `</think>`.
+   */
+  onReclassifyTextAsThinking?: (recoveredThinking: string) => void;
 }
 
 export interface LlmTurnResult {
   text: string;
   thinking: string;
+  anthropicThinkingBlocks?: AnthropicThinkingBlock[];
+  stopReason?: string;
   toolCalls: LlmToolCall[];
   inputTokens: number;
   outputTokens: number;
@@ -59,12 +74,14 @@ export interface LlmTurnResult {
 
 class ThinkTagSplitter {
   private inThink = false;
+  private sawExplicitOpen = false;
   private carry = '';
 
   push(
     chunk: string,
     onThink: (s: string) => void,
-    onText: (s: string) => void
+    onText: (s: string) => void,
+    onStandaloneClose?: (tailBeforeClose: string) => void
   ): void {
     let data = this.carry + chunk;
     this.carry = '';
@@ -72,13 +89,38 @@ class ThinkTagSplitter {
     while (data.length > 0) {
       if (!this.inThink) {
         const openIdx = data.indexOf('<think>');
+        const closeIdx = data.indexOf('</think>');
+
+        // Handle Jinja templates that prefill `<think>\n` in the prompt so stream emits `...thoughts...</think>answer`
+        if (
+          !this.sawExplicitOpen &&
+          closeIdx !== -1 &&
+          (openIdx === -1 || closeIdx < openIdx)
+        ) {
+          const beforeClose = data.slice(0, closeIdx);
+          if (onStandaloneClose) {
+            onStandaloneClose(beforeClose);
+          } else if (beforeClose) {
+            onThink(beforeClose);
+          }
+          data = data.slice(closeIdx + 8);
+          this.sawExplicitOpen = true;
+          this.inThink = false;
+          continue;
+        }
+
         if (openIdx !== -1) {
           if (openIdx > 0) onText(data.slice(0, openIdx));
           data = data.slice(openIdx + 7);
+          this.sawExplicitOpen = true;
           this.inThink = true;
           continue;
         }
-        const partial = longestPrefixSuffix(data, '<think>');
+        const partialOpen = longestPrefixSuffix(data, '<think>');
+        const partialClose = !this.sawExplicitOpen
+          ? longestPrefixSuffix(data, '</think>')
+          : 0;
+        const partial = Math.max(partialOpen, partialClose);
         if (partial > 0) {
           const safe = data.slice(0, data.length - partial);
           if (safe) onText(safe);
@@ -124,15 +166,37 @@ function longestPrefixSuffix(str: string, tag: string): number {
   return 0;
 }
 
-function safeParseJsonObject(raw: string): Record<string, unknown> {
-  if (!raw || !raw.trim()) return {};
+function parseToolArgsObject(
+  raw: string,
+  truncatedByLength = false
+): { args: Record<string, unknown>; parseError?: string } {
+  if (!raw || !raw.trim()) {
+    if (truncatedByLength) {
+      return {
+        args: {},
+        parseError:
+          'Odpowiedź modelu została ucięta przez limit tokenów wyjściowych (max_tokens) przed wygenerowaniem argumentów narzędzia.',
+      };
+    }
+    return { args: {} };
+  }
   try {
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? parsed
-      : { value: parsed };
-  } catch {
-    return { raw };
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { args: parsed };
+    }
+    return {
+      args: { value: parsed },
+      parseError:
+        'Argumenty narzędzia muszą być obiektem JSON (klucz-wartość), a nie tablicą lub wartością prostą.',
+    };
+  } catch (err: any) {
+    return {
+      args: { _raw: raw.slice(0, 1200) },
+      parseError: truncatedByLength
+        ? 'Odpowiedź została ucięta w połowie JSON-a przez limit tokenów wyjściowych (max_tokens). Podziel operację na mniejsze kroki.'
+        : `Uszkodzony JSON argumentów narzędzia: ${err?.message || 'parse error'}`,
+    };
   }
 }
 
@@ -165,6 +229,19 @@ export async function streamLlmTurn(params: {
     return streamGemini(params);
   }
   return streamOpenAiCompatible(params);
+}
+
+interface OpenAiExtraFlags {
+  topK: boolean;
+  chatTemplateKwargs: boolean;
+  reasoning: boolean;
+  streamUsage: boolean;
+}
+
+const openAiSupportedFlagsCache = new Map<string, OpenAiExtraFlags>();
+
+export function clearOpenAiFlagsCache(): void {
+  openAiSupportedFlagsCache.clear();
 }
 
 // ============================================================================
@@ -202,7 +279,13 @@ async function streamOpenAiCompatible(params: {
     messages.push({ role: 'system', content: systemPrompt });
   }
 
-  for (const t of turns) {
+  const pendingToolImageBatches: Array<{
+    toolName: string;
+    images: ImageAttachment[];
+  }> = [];
+
+  for (let i = 0; i < turns.length; i++) {
+    const t = turns[i];
     if (t.role === 'user') {
       if (t.images && t.images.length > 0 && model.supportsVision) {
         const parts: any[] = [];
@@ -212,11 +295,22 @@ async function streamOpenAiCompatible(params: {
         }
         messages.push({ role: 'user', content: parts });
       } else {
-        messages.push({ role: 'user', content: t.content });
+        messages.push({ role: 'user', content: t.content || '' });
       }
     } else if (t.role === 'assistant') {
-      const msg: any = { role: 'assistant', content: t.content || null };
-      if (t.toolCalls && t.toolCalls.length > 0) {
+      const hasToolCalls = Boolean(t.toolCalls && t.toolCalls.length > 0);
+      const msg: any = {
+        role: 'assistant',
+        content: t.content ? t.content : hasToolCalls ? null : '',
+      };
+      if (
+        t.thinking &&
+        hasToolCalls &&
+        (provider.id === 'local' || /deepseek|qwen/i.test(model.id))
+      ) {
+        msg.reasoning_content = t.thinking;
+      }
+      if (hasToolCalls && t.toolCalls) {
         msg.tool_calls = t.toolCalls.map((tc) => ({
           id: tc.id,
           type: 'function',
@@ -234,15 +328,25 @@ async function streamOpenAiCompatible(params: {
         content: t.content || '',
       });
       if (t.images && t.images.length > 0 && model.supportsVision) {
-        const parts: any[] = [
-          {
+        pendingToolImageBatches.push({
+          toolName: t.toolName || 'MCP',
+          images: t.images.slice(0, 3),
+        });
+      }
+      // Emit buffered tool images ONLY after the entire consecutive tool_calls batch completes
+      const nextTurn = turns[i + 1];
+      if ((!nextTurn || nextTurn.role !== 'tool') && pendingToolImageBatches.length > 0) {
+        const parts: any[] = [];
+        for (const batch of pendingToolImageBatches) {
+          parts.push({
             type: 'text',
-            text: `[Podgląd obrazu zwróconego przez narzędzie ${t.toolName || 'MCP'}]`,
-          },
-        ];
-        for (const img of t.images.slice(0, 3)) {
-          parts.push({ type: 'image_url', image_url: { url: img.dataUrl } });
+            text: `[Podgląd obrazu zwróconego przez narzędzie ${batch.toolName}]`,
+          });
+          for (const img of batch.images) {
+            parts.push({ type: 'image_url', image_url: { url: img.dataUrl } });
+          }
         }
+        pendingToolImageBatches.length = 0;
         messages.push({ role: 'user', content: parts });
       }
     }
@@ -267,8 +371,9 @@ async function streamOpenAiCompatible(params: {
   const isLocal = provider.id === 'local';
   const isOpenRouter = provider.id === 'openrouter' || baseUrl.includes('openrouter.ai');
   const level = sampling.thinkingLevel || 'medium';
+  const flagCacheKey = `${provider.id}::${baseUrl}`;
 
-  const buildBody = (includeExtras: boolean): any => {
+  const buildBody = (flags: OpenAiExtraFlags): any => {
     const body: any = {
       model: model.id,
       messages,
@@ -281,28 +386,26 @@ async function streamOpenAiCompatible(params: {
       if (sampling.maxOutputTokens && sampling.maxOutputTokens > 0) {
         body.max_tokens = sampling.maxOutputTokens;
       }
-      if (includeExtras && sampling.topK > 0) {
+      if (flags.topK && sampling.topK > 0) {
         body.top_k = sampling.topK;
       }
-      if (includeExtras) {
-        if (level === 'off') {
-          body.chat_template_kwargs = { enable_thinking: false };
-        } else {
-          body.chat_template_kwargs = { enable_thinking: true };
-          body.reasoning_effort = level === 'max' ? 'high' : level;
-        }
+      if (flags.chatTemplateKwargs) {
+        body.chat_template_kwargs = { enable_thinking: level !== 'off' };
       }
-    } else if (isOpenRouter && includeExtras) {
+      if (flags.reasoning && level !== 'off') {
+        body.reasoning_effort = level === 'max' ? 'high' : level;
+      }
+    } else if (isOpenRouter && flags.reasoning) {
       if (level === 'off') {
         body.reasoning = { enabled: false };
       } else {
         body.reasoning = { effort: level === 'max' ? 'high' : level };
       }
-    } else if (provider.id === 'openai' && includeExtras && level !== 'off') {
+    } else if (provider.id === 'openai' && flags.reasoning && level !== 'off') {
       body.reasoning_effort = level === 'max' ? 'high' : level;
     }
 
-    if (includeExtras) {
+    if (flags.streamUsage) {
       body.stream_options = { include_usage: true };
     }
     if (tools.length > 0) {
@@ -319,23 +422,82 @@ async function streamOpenAiCompatible(params: {
     return body;
   };
 
+  const cachedFlags = openAiSupportedFlagsCache.get(flagCacheKey);
+  let activeFlags: OpenAiExtraFlags = cachedFlags
+    ? { ...cachedFlags }
+    : {
+        topK: true,
+        chatTemplateKwargs: true,
+        reasoning: true,
+        streamUsage: true,
+      };
+
   let res = await fetch(url, {
     method: 'POST',
     headers,
-    body: JSON.stringify(buildBody(true)),
+    body: JSON.stringify(buildBody(activeFlags)),
     signal,
   });
 
-  // Graceful retry if a server rejects stream_options / top_k / reasoning_effort / chat_template_kwargs
+  // Selective graceful retry: disable ONLY the rejected non-standard parameters first
+  // and cache the working flag set per baseUrl so subsequent turns have zero wasted 400 retries!
   if (res.status === 400 || res.status === 422) {
     const errText = await res.text();
-    if (/stream_options|top_k|reasoning|chat_template|unknown|unrecognized|unsupported/i.test(errText)) {
+    if (/stream_options|top_k|reasoning|chat_template|unknown|unrecognized|unsupported|extra_forbidden/i.test(errText)) {
+      const mentionsSpecific =
+        /stream_options|top_k|reasoning_effort|\breasoning\b|chat_template_kwargs|chat_template/i.test(
+          errText
+        );
+      const retryFlags: OpenAiExtraFlags = mentionsSpecific
+        ? {
+            topK: activeFlags.topK && !/top_k/i.test(errText),
+            chatTemplateKwargs:
+              activeFlags.chatTemplateKwargs && !/chat_template/i.test(errText),
+            reasoning: activeFlags.reasoning && !/reasoning/i.test(errText),
+            streamUsage:
+              activeFlags.streamUsage && !/stream_options/i.test(errText),
+          }
+        : {
+            topK: false,
+            chatTemplateKwargs: false,
+            reasoning: false,
+            streamUsage: false,
+          };
+
+      activeFlags = retryFlags;
       res = await fetch(url, {
         method: 'POST',
         headers,
-        body: JSON.stringify(buildBody(false)),
+        body: JSON.stringify(buildBody(activeFlags)),
         signal,
       });
+
+      // Second-chance bare fallback if selective retry still hit another unsupported extension field
+      if (
+        (res.status === 400 || res.status === 422) &&
+        (activeFlags.topK ||
+          activeFlags.chatTemplateKwargs ||
+          activeFlags.reasoning ||
+          activeFlags.streamUsage)
+      ) {
+        const errText2 = await res.text();
+        if (/stream_options|top_k|reasoning|chat_template|unknown|unrecognized|unsupported|extra_forbidden/i.test(errText2)) {
+          activeFlags = {
+            topK: false,
+            chatTemplateKwargs: false,
+            reasoning: false,
+            streamUsage: false,
+          };
+          res = await fetch(url, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(buildBody(activeFlags)),
+            signal,
+          });
+        } else {
+          throw new Error(`HTTP ${res.status}: ${errText2.slice(0, 500)}`);
+        }
+      }
     } else {
       throw new Error(`HTTP ${res.status}: ${errText.slice(0, 500)}`);
     }
@@ -346,8 +508,11 @@ async function streamOpenAiCompatible(params: {
     throw new Error(`HTTP ${res.status} (${url}): ${errText.slice(0, 600)}`);
   }
 
+  openAiSupportedFlagsCache.set(flagCacheKey, { ...activeFlags });
+
   let text = '';
   let thinking = '';
+  let stopReason: string | undefined;
   let inputTokens = 0;
   let outputTokens = 0;
   let hasServerUsage = false;
@@ -356,6 +521,7 @@ async function streamOpenAiCompatible(params: {
     number,
     { id: string; name: string; argsRaw: string }
   >();
+  let lastAutoToolIdx = -1;
   const splitter = new ThinkTagSplitter();
 
   const emitThink = (chunk: string) => {
@@ -373,6 +539,22 @@ async function streamOpenAiCompatible(params: {
     if (ttftMs === undefined) ttftMs = Date.now() - startTime;
     text += chunk;
     callbacks.onTextDelta(chunk);
+  };
+
+  const handleStandaloneThinkClose = (tailBeforeClose: string) => {
+    const now = Date.now();
+    if (thinkingStart === undefined) thinkingStart = startTime;
+    thinkingEnd = now;
+    const recovered = text + tailBeforeClose;
+    text = '';
+    if (recovered) {
+      thinking += recovered;
+      if (callbacks.onReclassifyTextAsThinking) {
+        callbacks.onReclassifyTextAsThinking(thinking);
+      } else if (tailBeforeClose) {
+        callbacks.onThinkingDelta(tailBeforeClose);
+      }
+    }
   };
 
   await readSseStream(res, signal, (dataStr) => {
@@ -396,34 +578,79 @@ async function streamOpenAiCompatible(params: {
 
     const choice = payload.choices?.[0];
     if (!choice) return;
+    if (typeof choice.finish_reason === 'string' && choice.finish_reason) {
+      stopReason = choice.finish_reason;
+    }
+    const isFullMessageChunk = !choice.delta && Boolean(choice.message);
     const delta = choice.delta || choice.message || {};
 
     const reasoningChunk =
       delta.reasoning_content ?? delta.reasoning ?? delta.thought;
     if (typeof reasoningChunk === 'string' && reasoningChunk.length > 0) {
-      emitThink(reasoningChunk);
+      if (!isFullMessageChunk || !thinking) {
+        emitThink(reasoningChunk);
+      }
     }
 
     if (typeof delta.content === 'string' && delta.content.length > 0) {
-      if (model.supportsThinking) {
-        splitter.push(delta.content, emitThink, emitText);
-      } else {
-        emitText(delta.content);
+      if (!isFullMessageChunk || !text) {
+        if (model.supportsThinking) {
+          splitter.push(
+            delta.content,
+            emitThink,
+            emitText,
+            handleStandaloneThinkClose
+          );
+        } else {
+          emitText(delta.content);
+        }
       }
     }
 
     if (Array.isArray(delta.tool_calls)) {
       for (const tc of delta.tool_calls) {
-        const idx = typeof tc.index === 'number' ? tc.index : 0;
+        let idx: number;
+        if (typeof tc.index === 'number') {
+          idx = tc.index;
+          lastAutoToolIdx = idx;
+        } else if (tc.id) {
+          let existingIdx = -1;
+          for (const [k, v] of toolCallsAcc.entries()) {
+            if (v.id === tc.id) {
+              existingIdx = k;
+              break;
+            }
+          }
+          if (existingIdx !== -1) {
+            idx = existingIdx;
+          } else {
+            idx = toolCallsAcc.size;
+          }
+          lastAutoToolIdx = idx;
+        } else {
+          idx = lastAutoToolIdx >= 0 ? lastAutoToolIdx : 0;
+          lastAutoToolIdx = idx;
+        }
+
         const cur = toolCallsAcc.get(idx) || {
           id: tc.id || `call_${idx}_${Date.now()}`,
           name: '',
           argsRaw: '',
         };
         if (tc.id) cur.id = tc.id;
-        if (tc.function?.name) cur.name += tc.function.name;
+        if (tc.function?.name) {
+          if (!cur.name || isFullMessageChunk) {
+            cur.name = tc.function.name;
+          } else if (tc.function.name !== cur.name) {
+            cur.name += tc.function.name;
+          }
+        }
         if (typeof tc.function?.arguments === 'string') {
-          cur.argsRaw += tc.function.arguments;
+          if (isFullMessageChunk && cur.argsRaw) {
+            // Do not duplicate arguments if server echoes full message in final usage chunk
+          } else {
+            cur.argsRaw += tc.function.arguments;
+          }
         }
         toolCallsAcc.set(idx, cur);
         if (ttftMs === undefined) ttftMs = Date.now() - startTime;
@@ -433,14 +660,22 @@ async function streamOpenAiCompatible(params: {
 
   splitter.flush(emitThink, emitText);
 
+  const truncatedByLength = stopReason === 'length';
   const toolCalls: LlmToolCall[] = Array.from(toolCallsAcc.entries())
     .sort((a, b) => a[0] - b[0])
     .filter(([, tc]) => Boolean(tc.name))
-    .map(([, tc]) => ({
-      id: tc.id,
-      name: tc.name,
-      args: safeParseJsonObject(tc.argsRaw),
-    }));
+    .map(([, tc]) => {
+      const { args, parseError } = parseToolArgsObject(
+        tc.argsRaw,
+        truncatedByLength
+      );
+      return {
+        id: tc.id,
+        name: tc.name,
+        args,
+        parseError,
+      };
+    });
 
   if (!hasServerUsage) {
     inputTokens = estimateTokens(
@@ -456,6 +691,7 @@ async function streamOpenAiCompatible(params: {
   return {
     text,
     thinking,
+    stopReason,
     toolCalls,
     inputTokens,
     outputTokens,
@@ -505,11 +741,14 @@ async function streamAnthropic(params: {
   let thinkingStart: number | undefined;
   let thinkingEnd: number | undefined;
 
-  const messages: any[] = [];
+  const rawMessages: any[] = [];
+  const thinkBudget = thinkingBudgetForLevel(sampling.thinkingLevel || 'medium');
+  const thinkingEnabledForRequest = model.supportsThinking && thinkBudget >= 1024;
+
   for (const t of turns) {
     if (t.role === 'user') {
       const blocks: any[] = [];
-      if (t.images && t.images.length > 0) {
+      if (t.images && t.images.length > 0 && model.supportsVision) {
         for (const img of t.images) {
           const { mimeType, base64 } = parseBase64DataUrl(img.dataUrl);
           blocks.push({
@@ -521,9 +760,31 @@ async function streamAnthropic(params: {
       if (t.content) {
         blocks.push({ type: 'text', text: t.content });
       }
-      messages.push({ role: 'user', content: blocks });
+      if (blocks.length > 0) {
+        rawMessages.push({ role: 'user', content: blocks });
+      }
     } else if (t.role === 'assistant') {
       const blocks: any[] = [];
+      if (
+        thinkingEnabledForRequest &&
+        t.anthropicThinkingBlocks &&
+        t.anthropicThinkingBlocks.length > 0
+      ) {
+        for (const tb of t.anthropicThinkingBlocks) {
+          if (tb.type === 'thinking' && tb.signature) {
+            blocks.push({
+              type: 'thinking',
+              thinking: tb.thinking,
+              signature: tb.signature,
+            });
+          } else if (tb.type === 'redacted_thinking' && tb.data) {
+            blocks.push({
+              type: 'redacted_thinking',
+              data: tb.data,
+            });
+          }
+        }
+      }
       if (t.content) blocks.push({ type: 'text', text: t.content });
       if (t.toolCalls) {
         for (const tc of t.toolCalls) {
@@ -536,12 +797,12 @@ async function streamAnthropic(params: {
         }
       }
       if (blocks.length > 0) {
-        messages.push({ role: 'assistant', content: blocks });
+        rawMessages.push({ role: 'assistant', content: blocks });
       }
     } else if (t.role === 'tool') {
       const contentBlocks: any[] = [];
       if (t.content) contentBlocks.push({ type: 'text', text: t.content });
-      if (t.images && t.images.length > 0) {
+      if (t.images && t.images.length > 0 && model.supportsVision) {
         for (const img of t.images.slice(0, 3)) {
           const { mimeType, base64 } = parseBase64DataUrl(img.dataUrl);
           contentBlocks.push({
@@ -555,7 +816,7 @@ async function streamAnthropic(params: {
         tool_use_id: t.toolCallId || 'tool_0',
         content: contentBlocks.length > 0 ? contentBlocks : '(ok)',
       };
-      const prev = messages[messages.length - 1];
+      const prev = rawMessages[rawMessages.length - 1];
       if (
         prev &&
         prev.role === 'user' &&
@@ -564,8 +825,19 @@ async function streamAnthropic(params: {
       ) {
         prev.content.push(toolResultBlock);
       } else {
-        messages.push({ role: 'user', content: [toolResultBlock] });
+        rawMessages.push({ role: 'user', content: [toolResultBlock] });
       }
+    }
+  }
+
+  // Defensive merge of any adjacent same-role turns to guarantee strict user/assistant alternation
+  const messages: any[] = [];
+  for (const m of rawMessages) {
+    const prev = messages[messages.length - 1];
+    if (prev && prev.role === m.role) {
+      prev.content = [...prev.content, ...m.content];
+    } else {
+      messages.push(m);
     }
   }
 
@@ -575,59 +847,131 @@ async function streamAnthropic(params: {
   );
   const url = baseUrl.endsWith('/messages') ? baseUrl : `${baseUrl}/messages`;
 
-  // Cloud API (Anthropic): runs with native API defaults (no custom local temp/top_p/top_k overrides)
+  // Cloud API (Anthropic): runs with native API defaults + ephemeral Prompt Caching
+  // (up to 4 breakpoints: system + last tool + up to 2 non-thinking message blocks -> ~90% input discount)
   const resolvedMaxTokens = model.maxOutputTokens || 64000;
 
-  const buildBody = (maxTok: number) => {
+  const cloneMessagesWithCache = (enableCache: boolean) => {
+    const cloned = messages.map((m) => ({
+      role: m.role,
+      content: Array.isArray(m.content)
+        ? m.content.map((b: any) => ({ ...b }))
+        : m.content,
+    }));
+    if (!enableCache || cloned.length === 0) return cloned;
+
+    const markLastCacheableBlock = (msgObj: any) => {
+      if (!Array.isArray(msgObj.content)) return;
+      for (let idx = msgObj.content.length - 1; idx >= 0; idx--) {
+        const blk = msgObj.content[idx];
+        if (
+          blk &&
+          blk.type !== 'thinking' &&
+          blk.type !== 'redacted_thinking'
+        ) {
+          blk.cache_control = { type: 'ephemeral' };
+          return;
+        }
+      }
+    };
+
+    if (cloned.length >= 3) {
+      markLastCacheableBlock(cloned[cloned.length - 3]);
+      markLastCacheableBlock(cloned[cloned.length - 1]);
+    } else {
+      markLastCacheableBlock(cloned[cloned.length - 1]);
+    }
+    return cloned;
+  };
+
+  const buildBody = (maxTok: number, enableCache = true) => {
     const body: any = {
       model: model.id,
       max_tokens: maxTok,
-      messages,
+      messages: cloneMessagesWithCache(enableCache),
       stream: true,
     };
     if (systemPrompt.trim()) {
-      body.system = systemPrompt;
+      body.system = enableCache
+        ? [
+            {
+              type: 'text',
+              text: systemPrompt,
+              cache_control: { type: 'ephemeral' },
+            },
+          ]
+        : systemPrompt;
     }
-    const thinkBudget = thinkingBudgetForLevel(sampling.thinkingLevel || 'medium');
-    if (model.supportsThinking && thinkBudget >= 1024) {
-      const budget = Math.min(thinkBudget, Math.max(1024, maxTok - 1024));
+    const maxAllowedThink = Math.min(maxTok - 1024, Math.floor(maxTok * 0.6));
+    if (thinkingEnabledForRequest && maxAllowedThink >= 1024) {
+      const budget = Math.min(thinkBudget, maxAllowedThink);
       body.thinking = { type: 'enabled', budget_tokens: budget };
     }
     if (tools.length > 0) {
-      body.tools = tools.map((t) => ({
-        name: t.qualifiedName,
-        description: t.description || t.name,
-        input_schema: t.inputSchema || { type: 'object', properties: {} },
-      }));
+      body.tools = tools.map((t, idx) => {
+        const def: any = {
+          name: t.qualifiedName,
+          description: t.description || t.name,
+          input_schema: t.inputSchema || { type: 'object', properties: {} },
+        };
+        if (enableCache && idx === tools.length - 1) {
+          def.cache_control = { type: 'ephemeral' };
+        }
+        return def;
+      });
     }
     return body;
   };
 
+  const anthHeaders = {
+    'Content-Type': 'application/json',
+    'x-api-key': apiKey,
+    'anthropic-version': '2023-06-01',
+  };
+
+  let activeMaxTokens = resolvedMaxTokens;
+  let activeCache = true;
+
   let res = await fetch(url, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01',
-    },
-    body: JSON.stringify(buildBody(resolvedMaxTokens)),
+    headers: anthHeaders,
+    body: JSON.stringify(buildBody(activeMaxTokens, activeCache)),
     signal,
   });
 
-  // Fallback if an older Claude model caps max_tokens lower (e.g. 8192 / 16384)
-  if (res.status === 400 && resolvedMaxTokens > 8192) {
+  // Graceful fallbacks if a proxy rejects cache_control or an older Claude model caps max_tokens lower
+  if (res.status === 400) {
     const errText = await res.text();
-    if (/max_tokens/i.test(errText)) {
+    let shouldRetry = false;
+    if (/cache_control/i.test(errText) && activeCache) {
+      activeCache = false;
+      shouldRetry = true;
+    }
+    if (/max_tokens/i.test(errText) && activeMaxTokens > 8192) {
+      activeMaxTokens = 8192;
+      shouldRetry = true;
+    }
+    if (shouldRetry) {
       res = await fetch(url, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': apiKey,
-          'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify(buildBody(8192)),
+        headers: anthHeaders,
+        body: JSON.stringify(buildBody(activeMaxTokens, activeCache)),
         signal,
       });
+      if (res.status === 400 && activeMaxTokens > 8192) {
+        const errText2 = await res.text();
+        if (/max_tokens/i.test(errText2)) {
+          activeMaxTokens = 8192;
+          res = await fetch(url, {
+            method: 'POST',
+            headers: anthHeaders,
+            body: JSON.stringify(buildBody(activeMaxTokens, activeCache)),
+            signal,
+          });
+        } else {
+          throw new Error(`Anthropic HTTP 400: ${errText2.slice(0, 600)}`);
+        }
+      }
     } else {
       throw new Error(`Anthropic HTTP 400: ${errText.slice(0, 600)}`);
     }
@@ -642,12 +986,14 @@ async function streamAnthropic(params: {
 
   let text = '';
   let thinking = '';
+  let stopReason: string | undefined;
   let inputTokens = 0;
   let outputTokens = 0;
   const toolBlocks = new Map<
     number,
     { id: string; name: string; argsRaw: string }
   >();
+  const thinkingBlocksAcc = new Map<number, AnthropicThinkingBlock>();
 
   await readSseStream(res, signal, (dataStr) => {
     let ev: any;
@@ -662,14 +1008,30 @@ async function streamAnthropic(params: {
         (ev.message.usage.input_tokens || 0) +
         (ev.message.usage.cache_read_input_tokens || 0) +
         (ev.message.usage.cache_creation_input_tokens || 0);
-    } else if (ev.type === 'message_delta' && ev.usage) {
-      outputTokens = ev.usage.output_tokens || outputTokens;
+    } else if (ev.type === 'message_delta') {
+      if (ev.usage) {
+        outputTokens = ev.usage.output_tokens || outputTokens;
+      }
+      if (typeof ev.delta?.stop_reason === 'string') {
+        stopReason = ev.delta.stop_reason;
+      }
     } else if (ev.type === 'content_block_start' && ev.content_block) {
       if (ev.content_block.type === 'tool_use') {
         toolBlocks.set(ev.index, {
           id: ev.content_block.id,
           name: ev.content_block.name,
           argsRaw: '',
+        });
+      } else if (ev.content_block.type === 'thinking') {
+        thinkingBlocksAcc.set(ev.index, {
+          type: 'thinking',
+          thinking: String(ev.content_block.thinking || ''),
+          signature: String(ev.content_block.signature || ''),
+        });
+      } else if (ev.content_block.type === 'redacted_thinking') {
+        thinkingBlocksAcc.set(ev.index, {
+          type: 'redacted_thinking',
+          data: String(ev.content_block.data || ''),
         });
       }
     } else if (ev.type === 'content_block_delta' && ev.delta) {
@@ -679,7 +1041,19 @@ async function streamAnthropic(params: {
         if (thinkingStart === undefined) thinkingStart = now;
         thinkingEnd = now;
         thinking += ev.delta.thinking;
+        const tb = thinkingBlocksAcc.get(ev.index);
+        if (tb && tb.type === 'thinking') {
+          tb.thinking += ev.delta.thinking;
+        }
         callbacks.onThinkingDelta(ev.delta.thinking);
+      } else if (
+        ev.delta.type === 'signature_delta' &&
+        typeof ev.delta.signature === 'string'
+      ) {
+        const tb = thinkingBlocksAcc.get(ev.index);
+        if (tb && tb.type === 'thinking') {
+          tb.signature += ev.delta.signature;
+        }
       } else if (ev.delta.type === 'text_delta' && ev.delta.text) {
         if (ttftMs === undefined) ttftMs = Date.now() - startTime;
         text += ev.delta.text;
@@ -696,21 +1070,61 @@ async function streamAnthropic(params: {
     }
   });
 
+  const truncatedByMaxTokens = stopReason === 'max_tokens';
   const toolCalls: LlmToolCall[] = Array.from(toolBlocks.entries())
     .sort((a, b) => a[0] - b[0])
-    .map(([, blk]) => ({
-      id: blk.id,
-      name: blk.name,
-      args: safeParseJsonObject(blk.argsRaw),
-    }));
+    .map(([, blk]) => {
+      const { args, parseError } = parseToolArgsObject(
+        blk.argsRaw,
+        truncatedByMaxTokens
+      );
+      return {
+        id: blk.id,
+        name: blk.name,
+        args,
+        parseError,
+      };
+    });
+
+  const anthropicThinkingBlocks: AnthropicThinkingBlock[] = Array.from(
+    thinkingBlocksAcc.entries()
+  )
+    .sort((a, b) => a[0] - b[0])
+    .map(([, b]) => b)
+    .filter(
+      (b) =>
+        (b.type === 'thinking' && Boolean(b.signature)) ||
+        (b.type === 'redacted_thinking' && Boolean(b.data))
+    );
+
+  let estimatedUsage = false;
+  if (inputTokens === 0 && outputTokens === 0) {
+    estimatedUsage = true;
+    inputTokens = estimateTokens(
+      systemPrompt +
+        JSON.stringify(messages) +
+        (tools.length ? JSON.stringify(tools.map((t) => t.inputSchema)) : '')
+    );
+    outputTokens = estimateTokens(
+      text + thinking + JSON.stringify(toolCalls)
+    );
+  } else if (outputTokens === 0 && (text || thinking || toolCalls.length > 0)) {
+    estimatedUsage = true;
+    outputTokens = estimateTokens(
+      text + thinking + JSON.stringify(toolCalls)
+    );
+  }
 
   return {
     text,
     thinking,
+    anthropicThinkingBlocks:
+      anthropicThinkingBlocks.length > 0 ? anthropicThinkingBlocks : undefined,
+    stopReason,
     toolCalls,
     inputTokens,
     outputTokens,
-    estimatedUsage: inputTokens === 0 && outputTokens === 0,
+    estimatedUsage,
     ttftMs,
     totalMs: Date.now() - startTime,
     thinkingMs:
@@ -756,37 +1170,92 @@ function parseAnthropicRateLimitHeaders(
 // 3. Google Gemini API
 // ============================================================================
 function sanitizeSchemaForGemini(schema: any): any {
-  if (!schema || typeof schema !== 'object') return { type: 'OBJECT' };
+  if (!schema || typeof schema !== 'object') return { type: 'STRING' };
   if (Array.isArray(schema)) return schema.map(sanitizeSchemaForGemini);
 
+  // Handle Pydantic v2 / FastMCP Optional[T] unions: { anyOf: [{ type: 'string' }, { type: 'null' }] }
+  const unionList = Array.isArray(schema.anyOf)
+    ? schema.anyOf
+    : Array.isArray(schema.oneOf)
+      ? schema.oneOf
+      : null;
+  if (unionList && unionList.length > 0) {
+    const hasNull = unionList.some(
+      (item: any) => item && item.type === 'null'
+    );
+    const nonNullBranch =
+      unionList.find((item: any) => item && item.type !== 'null') ||
+      unionList[0];
+    const sanitized = sanitizeSchemaForGemini(nonNullBranch);
+    if (typeof schema.description === 'string' && !sanitized.description) {
+      sanitized.description = schema.description;
+    }
+    if (hasNull) {
+      sanitized.nullable = true;
+    }
+    return sanitized;
+  }
+
   const out: any = {};
-  const allowed = [
-    'type',
-    'description',
-    'enum',
-    'items',
-    'properties',
-    'required',
-  ];
-  for (const key of allowed) {
-    if (schema[key] === undefined) continue;
-    if (key === 'type') {
-      const t = Array.isArray(schema.type)
-        ? schema.type.find((x: string) => x !== 'null') || 'string'
-        : schema.type;
-      out.type = String(t).toUpperCase();
-    } else if (key === 'properties' && typeof schema.properties === 'object') {
-      out.properties = {};
-      for (const [pk, pv] of Object.entries(schema.properties)) {
-        out.properties[pk] = sanitizeSchemaForGemini(pv);
-      }
-    } else if (key === 'items') {
-      out.items = sanitizeSchemaForGemini(schema.items);
+  if (typeof schema.description === 'string' && schema.description) {
+    out.description = schema.description;
+  }
+  if (typeof schema.nullable === 'boolean') {
+    out.nullable = schema.nullable;
+  }
+
+  if (schema.type !== undefined) {
+    if (Array.isArray(schema.type)) {
+      if (schema.type.includes('null')) out.nullable = true;
+      const primary =
+        schema.type.find((x: string) => x !== 'null') || 'string';
+      out.type = String(primary).toUpperCase();
+    } else if (schema.type === 'null') {
+      out.type = 'STRING';
+      out.nullable = true;
     } else {
-      out[key] = schema[key];
+      out.type = String(schema.type).toUpperCase();
     }
   }
-  if (!out.type) out.type = 'OBJECT';
+
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    const filteredEnum = schema.enum.filter((v: any) => v !== null);
+    if (filteredEnum.length > 0) {
+      out.enum = filteredEnum.map((v: any) => String(v));
+      if (!out.type) out.type = 'STRING';
+    }
+  }
+
+  if (schema.properties && typeof schema.properties === 'object') {
+    const props: Record<string, any> = {};
+    for (const [pk, pv] of Object.entries(schema.properties)) {
+      props[pk] = sanitizeSchemaForGemini(pv);
+    }
+    if (Object.keys(props).length > 0) {
+      out.properties = props;
+      if (!out.type) out.type = 'OBJECT';
+      if (Array.isArray(schema.required)) {
+        const validReq = schema.required.filter(
+          (k: any) => typeof k === 'string' && k in props
+        );
+        if (validReq.length > 0) {
+          out.required = validReq;
+        }
+      }
+    }
+  }
+
+  if (schema.items !== undefined) {
+    out.items = sanitizeSchemaForGemini(schema.items);
+    if (!out.type) out.type = 'ARRAY';
+  }
+
+  if (!out.type) {
+    out.type = schema.properties ? 'OBJECT' : 'STRING';
+  }
+  if (out.type === 'ARRAY' && !out.items) {
+    out.items = { type: 'STRING' };
+  }
   return out;
 }
 
@@ -823,27 +1292,35 @@ async function streamGemini(params: {
   let thinkingStart: number | undefined;
   let thinkingEnd: number | undefined;
 
-  const contents: any[] = [];
+  const rawContents: any[] = [];
   for (const t of turns) {
     if (t.role === 'user') {
       const parts: any[] = [];
       if (t.content) parts.push({ text: t.content });
-      if (t.images && t.images.length > 0) {
+      if (t.images && t.images.length > 0 && model.supportsVision) {
         for (const img of t.images) {
           const { mimeType, base64 } = parseBase64DataUrl(img.dataUrl);
           parts.push({ inlineData: { mimeType, data: base64 } });
         }
       }
-      contents.push({ role: 'user', parts });
+      if (parts.length > 0) {
+        rawContents.push({ role: 'user', parts });
+      }
     } else if (t.role === 'assistant') {
       const parts: any[] = [];
       if (t.content) parts.push({ text: t.content });
       if (t.toolCalls) {
         for (const tc of t.toolCalls) {
-          parts.push({ functionCall: { name: tc.name, args: tc.args || {} } });
+          const fcPart: any = {
+            functionCall: { name: tc.name, args: tc.args || {} },
+          };
+          if (tc.thoughtSignature) {
+            fcPart.thoughtSignature = tc.thoughtSignature;
+          }
+          parts.push(fcPart);
         }
       }
-      if (parts.length > 0) contents.push({ role: 'model', parts });
+      if (parts.length > 0) rawContents.push({ role: 'model', parts });
     } else if (t.role === 'tool') {
       const parts: any[] = [
         {
@@ -853,13 +1330,35 @@ async function streamGemini(params: {
           },
         },
       ];
-      if (t.images && t.images.length > 0) {
+      if (t.images && t.images.length > 0 && model.supportsVision) {
         for (const img of t.images.slice(0, 3)) {
           const { mimeType, base64 } = parseBase64DataUrl(img.dataUrl);
           parts.push({ inlineData: { mimeType, data: base64 } });
         }
       }
-      contents.push({ role: 'user', parts });
+      // Group consecutive tool responses into a single Gemini user turn
+      const prev = rawContents[rawContents.length - 1];
+      if (
+        prev &&
+        prev.role === 'user' &&
+        Array.isArray(prev.parts) &&
+        prev.parts.some((p: any) => Boolean(p.functionResponse))
+      ) {
+        prev.parts.push(...parts);
+      } else {
+        rawContents.push({ role: 'user', parts });
+      }
+    }
+  }
+
+  // Defensive merge of adjacent identical roles to preserve strict user/model alternation
+  const contents: any[] = [];
+  for (const item of rawContents) {
+    const prev = contents[contents.length - 1];
+    if (prev && prev.role === item.role) {
+      prev.parts = [...prev.parts, ...item.parts];
+    } else {
+      contents.push(item);
     }
   }
 
@@ -867,7 +1366,7 @@ async function streamGemini(params: {
     provider.baseUrl || 'https://generativelanguage.googleapis.com/v1beta'
   ).replace(/\/+$/, '');
   const cleanModelId = model.id.replace(/^models\//, '');
-  const url = `${baseUrl}/models/${encodeURIComponent(cleanModelId)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
+  const url = `${baseUrl}/models/${encodeURIComponent(cleanModelId)}:streamGenerateContent?alt=sse`;
 
   // Cloud API (Google Gemini): runs with native API defaults + selected thinking level
   const body: any = { contents };
@@ -889,18 +1388,30 @@ async function streamGemini(params: {
   if (tools.length > 0) {
     body.tools = [
       {
-        functionDeclarations: tools.map((t) => ({
-          name: t.qualifiedName,
-          description: t.description || t.name,
-          parameters: sanitizeSchemaForGemini(t.inputSchema),
-        })),
+        functionDeclarations: tools.map((t) => {
+          const cleanParams = sanitizeSchemaForGemini(t.inputSchema);
+          const hasProps =
+            cleanParams.properties &&
+            Object.keys(cleanParams.properties).length > 0;
+          const decl: any = {
+            name: t.qualifiedName,
+            description: t.description || t.name,
+          };
+          if (cleanParams.type !== 'OBJECT' || hasProps) {
+            decl.parameters = cleanParams;
+          }
+          return decl;
+        }),
       },
     ];
   }
 
   const res = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey,
+    },
     body: JSON.stringify(body),
     signal,
   });
@@ -912,6 +1423,7 @@ async function streamGemini(params: {
 
   let text = '';
   let thinking = '';
+  let stopReason: string | undefined;
   let inputTokens = 0;
   let outputTokens = 0;
   const toolCalls: LlmToolCall[] = [];
@@ -931,7 +1443,17 @@ async function streamGemini(params: {
           (payload.usageMetadata.thoughtsTokenCount || 0) || outputTokens;
     }
 
-    const parts = payload.candidates?.[0]?.content?.parts;
+    const cand = payload.candidates?.[0];
+    if (typeof cand?.finishReason === 'string' && cand.finishReason) {
+      stopReason = cand.finishReason;
+    } else if (
+      typeof payload.promptFeedback?.blockReason === 'string' &&
+      payload.promptFeedback.blockReason
+    ) {
+      stopReason = payload.promptFeedback.blockReason;
+    }
+
+    const parts = cand?.content?.parts;
     if (!Array.isArray(parts)) return;
 
     for (const part of parts) {
@@ -948,6 +1470,7 @@ async function streamGemini(params: {
         callbacks.onTextDelta(part.text);
       } else if (part.functionCall) {
         if (ttftMs === undefined) ttftMs = Date.now() - startTime;
+        const sig = part.thoughtSignature ?? part.thought_signature;
         toolCalls.push({
           id: `gem_${Date.now()}_${toolCalls.length}`,
           name: String(part.functionCall.name),
@@ -955,18 +1478,38 @@ async function streamGemini(params: {
             part.functionCall.args && typeof part.functionCall.args === 'object'
               ? part.functionCall.args
               : {},
+          thoughtSignature: typeof sig === 'string' ? sig : undefined,
         });
       }
     }
   });
 
+  let estimatedUsage = false;
+  if (inputTokens === 0 && outputTokens === 0) {
+    estimatedUsage = true;
+    inputTokens = estimateTokens(
+      systemPrompt +
+        JSON.stringify(contents) +
+        (tools.length ? JSON.stringify(tools.map((t) => t.inputSchema)) : '')
+    );
+    outputTokens = estimateTokens(
+      text + thinking + JSON.stringify(toolCalls)
+    );
+  } else if (outputTokens === 0 && (text || thinking || toolCalls.length > 0)) {
+    estimatedUsage = true;
+    outputTokens = estimateTokens(
+      text + thinking + JSON.stringify(toolCalls)
+    );
+  }
+
   return {
     text,
     thinking,
+    stopReason,
     toolCalls,
     inputTokens,
     outputTokens,
-    estimatedUsage: inputTokens === 0 && outputTokens === 0,
+    estimatedUsage,
     ttftMs,
     totalMs: Date.now() - startTime,
     thinkingMs:
@@ -1006,6 +1549,41 @@ async function fetchPublicOpenRouterRows(apiKey?: string): Promise<any[]> {
   return rows;
 }
 
+export function inferModelCapabilities(
+  fullId: string,
+  meta?: any
+): { supportsVision: boolean; supportsThinking: boolean } {
+  let supportsVision: boolean;
+  const inputMods = meta?.architecture?.input_modalities;
+  if (Array.isArray(inputMods)) {
+    supportsVision = inputMods.includes('image');
+  } else if (typeof meta?.architecture?.modality === 'string') {
+    supportsVision = meta.architecture.modality.includes('image');
+  } else if (/o1-mini|o3-mini/i.test(fullId)) {
+    supportsVision = false;
+  } else {
+    supportsVision =
+      /vision|-vl\b|qvq|pixtral|claude|gemini|gpt-4o|gpt-4\.1|gpt-5|gpt-6|\bo1\b|\bo3\b|o4|qwen3\.5|qwen4/i.test(
+        fullId
+      );
+  }
+
+  let supportsThinking: boolean;
+  const supportedParams = meta?.supported_parameters;
+  const thinkingIdPattern =
+    /qwen3|qwen4|qwq|qvq|deepseek-r1|deepseek-reasoner|reasoner|think|claude-3-7|claude-4|claude-5|claude-opus|claude-sonnet|claude-haiku-[45]|claude-fable|claude-mythos|gemini-2\.5|gemini-3|gemini-4|gemini-helium|\bo1\b|o1-mini|\bo3\b|o3-mini|o4|gpt-5|gpt-6/i;
+  if (Array.isArray(supportedParams)) {
+    supportsThinking =
+      supportedParams.includes('reasoning') ||
+      supportedParams.includes('include_reasoning') ||
+      thinkingIdPattern.test(fullId);
+  } else {
+    supportsThinking = thinkingIdPattern.test(fullId);
+  }
+
+  return { supportsVision, supportsThinking };
+}
+
 function mapOpenRouterRow(
   providerId: ProviderConfig['id'],
   m: any,
@@ -1016,11 +1594,12 @@ function mapOpenRouterRow(
   const cleanName = String(m.name || id).replace(/^[^:]+:\s*/, '');
   const pIn = Number(m.pricing?.prompt || 0) * 1_000_000;
   const pOut = Number(m.pricing?.completion || 0) * 1_000_000;
+  const caps = inferModelCapabilities(fullId, m);
   return makeModel(providerId, id, cleanName, {
     contextWindow: Number(m.context_length) || 131072,
     maxOutputTokens: Number(m.top_provider?.max_completion_tokens) || undefined,
-    supportsVision: true,
-    supportsThinking: true,
+    supportsVision: caps.supportsVision,
+    supportsThinking: caps.supportsThinking,
     inputPricePerMillion: Number.isFinite(pIn) ? Number(pIn.toFixed(4)) : 0,
     outputPricePerMillion: Number.isFinite(pOut) ? Number(pOut.toFixed(4)) : 0,
   });
@@ -1032,7 +1611,8 @@ export async function fetchProviderLatestModels(
 ): Promise<CatalogModel[]> {
   const baseUrl = provider.baseUrl
     .replace(/\/+$/, '')
-    .replace(/\/chat\/completions$/, '');
+    .replace(/\/chat\/completions$/, '')
+    .replace(/\/messages$/, '');
 
   if (provider.id === 'anthropic') {
     if (apiKey) {
@@ -1050,29 +1630,31 @@ export async function fetchProviderLatestModels(
           return list
             .filter((m) => m?.id)
             .slice(0, 15)
-            .map((m) =>
-              makeModel(
+            .map((m) => {
+              const id = String(m.id);
+              const caps = inferModelCapabilities(id, m);
+              return makeModel(
                 'anthropic',
-                String(m.id),
-                String(m.display_name || m.id),
+                id,
+                String(m.display_name || id),
                 {
                   contextWindow: 1000000,
                   maxOutputTokens: 64000,
-                  supportsVision: true,
-                  supportsThinking: true,
-                  inputPricePerMillion: /opus/i.test(m.id)
+                  supportsVision: caps.supportsVision,
+                  supportsThinking: caps.supportsThinking,
+                  inputPricePerMillion: /opus/i.test(id)
                     ? 15
-                    : /haiku/i.test(m.id)
+                    : /haiku/i.test(id)
                       ? 0.8
                       : 3,
-                  outputPricePerMillion: /opus/i.test(m.id)
+                  outputPricePerMillion: /opus/i.test(id)
                     ? 75
-                    : /haiku/i.test(m.id)
+                    : /haiku/i.test(id)
                       ? 4
                       : 15,
                 }
-              )
-            );
+              );
+            });
         }
       }
     }
@@ -1092,10 +1674,10 @@ export async function fetchProviderLatestModels(
 
   if (provider.id === 'google') {
     if (apiKey) {
-      const res = await fetch(
-        `${baseUrl}/models?pageSize=100&key=${encodeURIComponent(apiKey)}`,
-        { signal: AbortSignal.timeout(10_000) }
-      );
+      const res = await fetch(`${baseUrl}/models?pageSize=100`, {
+        headers: { 'x-goog-api-key': apiKey },
+        signal: AbortSignal.timeout(10_000),
+      });
       if (res.ok) {
         const json: any = await res.json();
         const list: any[] = Array.isArray(json?.models) ? json.models : [];
@@ -1112,11 +1694,12 @@ export async function fetchProviderLatestModels(
           )
           .map((m) => {
             const id = String(m.name).replace(/^models\//, '');
+            const caps = inferModelCapabilities(id, m);
             return makeModel('google', id, String(m.displayName || id), {
               contextWindow: Number(m.inputTokenLimit) || 1048576,
               maxOutputTokens: Number(m.outputTokenLimit) || undefined,
-              supportsVision: true,
-              supportsThinking: true,
+              supportsVision: caps.supportsVision,
+              supportsThinking: Boolean(m.thinking) || caps.supportsThinking,
             });
           })
           .sort((a, b) => b.id.localeCompare(a.id))
@@ -1174,6 +1757,33 @@ export async function fetchProviderLatestModels(
   // Local OpenAI-compatible server OR official OpenAI with API key
   const headers: Record<string, string> = {};
   if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+
+  // For local servers (Strata / llama.cpp / llama-server), probe GET /props to discover
+  // the real loaded KV context size (n_ctx) and active mmproj multimodal support (modalities.vision).
+  let localPropsCtx = 0;
+  let localPropsVision: boolean | undefined;
+  if (provider.id === 'local') {
+    const serverOrigin = baseUrl.replace(/\/v1$/i, '');
+    try {
+      const propsRes = await fetch(`${serverOrigin}/props`, {
+        headers,
+        signal: AbortSignal.timeout(2_500),
+      });
+      if (propsRes.ok) {
+        const propsJson: any = await propsRes.json();
+        localPropsCtx =
+          Number(
+            propsJson?.default_generation_settings?.n_ctx || propsJson?.n_ctx
+          ) || 0;
+        if (typeof propsJson?.modalities?.vision === 'boolean') {
+          localPropsVision = propsJson.modalities.vision;
+        }
+      }
+    } catch {
+      // Non-llama.cpp local servers (LM Studio, Ollama, vLLM) simply may not expose /props
+    }
+  }
+
   const res = await fetch(`${baseUrl}/models`, {
     headers,
     signal: AbortSignal.timeout(8_000),
@@ -1192,11 +1802,29 @@ export async function fetchProviderLatestModels(
     )
     .map((m) => {
       const id = String(m.id);
+      const caps =
+        provider.id === 'local'
+          ? {
+              supportsVision:
+                m.capabilities?.vision !== undefined
+                  ? Boolean(m.capabilities.vision)
+                  : m.modalities?.vision !== undefined
+                    ? Boolean(m.modalities.vision)
+                    : localPropsVision !== undefined
+                      ? localPropsVision
+                      : true,
+              supportsThinking: true,
+            }
+          : inferModelCapabilities(id, m);
+      const detectedCtx =
+        Number(m.max_context_length || m.context_length) ||
+        (provider.id === 'local' ? localPropsCtx : 0) ||
+        Number(m.meta?.n_ctx_train) ||
+        131072;
       return makeModel(provider.id, id, id, {
-        contextWindow:
-          Number(m.max_context_length || m.context_length) || 131072,
-        supportsVision: true,
-        supportsThinking: true,
+        contextWindow: detectedCtx,
+        supportsVision: caps.supportsVision,
+        supportsThinking: caps.supportsThinking,
       });
     });
 }
@@ -1211,21 +1839,42 @@ async function readSseStream(
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
 
+  const processLine = (rawLine: string) => {
+    const line = rawLine.replace(/\r$/, '');
+    if (line.startsWith('data:')) {
+      const data = line.slice(5).trim();
+      if (data) onEventData(data);
+    }
+  };
+
   try {
     while (true) {
-      if (signal.aborted) break;
+      if (signal.aborted) {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore
+        }
+        break;
+      }
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done) {
+        buffer += decoder.decode();
+        break;
+      }
       buffer += decoder.decode(value, { stream: true });
 
       let nlIdx: number;
       while ((nlIdx = buffer.indexOf('\n')) !== -1) {
-        const line = buffer.slice(0, nlIdx).replace(/\r$/, '');
+        const line = buffer.slice(0, nlIdx);
         buffer = buffer.slice(nlIdx + 1);
-        if (line.startsWith('data:')) {
-          const data = line.slice(5).trim();
-          if (data) onEventData(data);
-        }
+        processLine(line);
+      }
+    }
+
+    if (!signal.aborted && buffer.trim()) {
+      for (const tailLine of buffer.split('\n')) {
+        processLine(tailLine);
       }
     }
   } finally {

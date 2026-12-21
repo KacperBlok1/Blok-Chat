@@ -3,19 +3,23 @@ import { PrismChatController } from './chatPanel';
 import { PrismDiffProvider } from './diffProvider';
 import { McpManager } from './mcpManager';
 import { PrismStorage } from './storage';
+import { SttManager } from './sttManager';
 
 let mcpManager: McpManager | undefined;
+let sttManager: SttManager | undefined;
 let controller: PrismChatController | undefined;
 
 export function activate(context: vscode.ExtensionContext): void {
   const storage = new PrismStorage(context);
   mcpManager = new McpManager();
+  sttManager = new SttManager(context.extensionPath);
   const diffProvider = new PrismDiffProvider();
   controller = new PrismChatController(
     context,
     storage,
     mcpManager,
-    diffProvider
+    diffProvider,
+    sttManager
   );
 
   context.subscriptions.push(
@@ -23,7 +27,10 @@ export function activate(context: vscode.ExtensionContext): void {
       PrismDiffProvider.scheme,
       diffProvider
     ),
-    diffProvider
+    diffProvider,
+    mcpManager,
+    sttManager,
+    controller
   );
 
   // Status bar quick launcher (bottom-right)
@@ -55,11 +62,15 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.commands.registerCommand('blokChat.sendProblems', () => {
       controller?.attachProblemsToChat(true);
+    }),
+    vscode.commands.registerCommand('blokChat.toggleVoice', () => {
+      void controller?.toggleVoice();
     })
   );
 }
 
 export function deactivate(): void {
   controller?.dispose();
+  sttManager?.dispose();
   mcpManager?.dispose();
 }

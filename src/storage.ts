@@ -20,6 +20,7 @@ import {
   ProviderConfig,
   ProviderVendor,
   SamplingSettings,
+  SttSettings,
   UsageDashboardSnapshot,
   UsageEvent,
   WindowUsageSummary,
@@ -42,6 +43,7 @@ interface PersistedSettings {
   permissionMode: PermissionMode;
   autoLoadProjectRules: boolean;
   obsidianExportDir: string;
+  sttSettings: SttSettings;
 }
 
 interface SessionSummary {
@@ -57,17 +59,59 @@ interface StoredImageRef extends Omit<ImageAttachment, 'dataUrl'> {
   mediaFile?: string;
 }
 
+const SHARED_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSyncMs(ms: number): void {
+  try {
+    Atomics.wait(SHARED_SLEEP_BUF, 0, 0, ms);
+  } catch {
+    // Fallback if Atomics.wait is restricted on worker thread
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // busy wait fallback for a few ms
+    }
+  }
+}
+
 /**
- * Atomic file write: writes to a temp file first, then atomically renames over target.
- * Prevents half-written/corrupted JSON if VS Code reloads or exits mid-save.
+ * Atomic file write: writes to a unique temp file first, then atomically renames over target
+ * with transient Windows EPERM/EBUSY retries and guaranteed temp cleanup on failure.
  */
 function atomicWriteJson(filePath: string, data: unknown): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  const rand = Math.random().toString(36).slice(2, 8);
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${rand}`;
   const json = JSON.stringify(data);
-  fs.writeFileSync(tmpPath, json, 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  try {
+    fs.writeFileSync(tmpPath, json, 'utf8');
+    let lastErr: any;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        fs.renameSync(tmpPath, filePath);
+        return;
+      } catch (err: any) {
+        lastErr = err;
+        const code = err?.code;
+        if (
+          (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') &&
+          attempt < 3
+        ) {
+          sleepSyncMs(15 * (attempt + 1));
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (lastErr) throw lastErr;
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
 }
 
 export class PrismStorage {
@@ -77,6 +121,10 @@ export class PrismStorage {
   private readonly mediaDir: string;
   private settings: PersistedSettings;
   private activeSession: ChatSession;
+  private summaryCache = new Map<
+    string,
+    { mtimeMs: number; summary: SessionSummary }
+  >();
 
   constructor(private readonly context: vscode.ExtensionContext) {
     this.rootDir = context.globalStorageUri.fsPath;
@@ -88,6 +136,166 @@ export class PrismStorage {
 
     this.settings = this.loadOrMigrateSettings();
     this.activeSession = this.loadInitialActiveSession();
+    setTimeout(() => {
+      this.pruneOrphanedMediaFiles();
+    }, 3000);
+  }
+
+  getMediaDir(): string {
+    return this.mediaDir;
+  }
+
+  ensureImageExternalized(img: ImageAttachment): string | undefined {
+    if (img.mediaFile) {
+      const safeFile = path.basename(img.mediaFile);
+      const existing = path.join(this.mediaDir, safeFile);
+      if (fs.existsSync(existing)) {
+        img.mediaFile = safeFile;
+        return safeFile;
+      }
+    }
+    if (img.dataUrl && img.dataUrl.startsWith('data:')) {
+      const match = /^data:([^;]+);base64,(.+)$/s.exec(img.dataUrl);
+      if (match) {
+        const ext =
+          match[1].split('/')[1]?.replace(/[^a-z0-9]/gi, '') || 'png';
+        const safeImgId = img.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+        const mediaName = `${safeImgId}.${ext}`;
+        const mediaPath = path.join(this.mediaDir, mediaName);
+        if (!fs.existsSync(mediaPath)) {
+          try {
+            fs.writeFileSync(mediaPath, Buffer.from(match[2], 'base64'));
+          } catch {
+            return undefined;
+          }
+        }
+        img.mediaFile = mediaName;
+        return mediaName;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Restores base64 `dataUrl` for images coming back from Webview (where `dataUrl`
+   * may have been projected to a lightweight `vscode-webview-resource` URI).
+   */
+  rehydrateIncomingImages(images: ImageAttachment[]): ImageAttachment[] {
+    if (!Array.isArray(images) || images.length === 0) return [];
+    const out: ImageAttachment[] = [];
+    for (const img of images) {
+      if (!img) continue;
+      if (typeof img.dataUrl === 'string' && img.dataUrl.startsWith('data:')) {
+        out.push(img);
+        continue;
+      }
+      if (typeof img.mediaFile === 'string' && img.mediaFile) {
+        const safeFile = path.basename(img.mediaFile);
+        const mediaPath = path.join(this.mediaDir, safeFile);
+        try {
+          if (fs.existsSync(mediaPath) && fs.statSync(mediaPath).isFile()) {
+            const b64 = fs.readFileSync(mediaPath).toString('base64');
+            const mime = img.mimeType || 'image/png';
+            out.push({
+              ...img,
+              mediaFile: safeFile,
+              mimeType: mime,
+              dataUrl: `data:${mime};base64,${b64}`,
+            });
+          }
+        } catch {
+          // ignore unreadable media file
+        }
+      }
+    }
+    return out;
+  }
+
+  pruneOrphanedMediaFiles(minAgeMs = 60 * 60 * 1000): number {
+    let removed = 0;
+    try {
+      const referenced = new Set<string>();
+      const collectFromSession = (rawSess: any) => {
+        if (!Array.isArray(rawSess?.messages)) return;
+        for (const m of rawSess.messages) {
+          for (const img of m?.images || []) {
+            if (typeof img?.mediaFile === 'string') referenced.add(img.mediaFile);
+          }
+          for (const tc of m?.toolCalls || []) {
+            for (const img of tc?.images || []) {
+              if (typeof img?.mediaFile === 'string') referenced.add(img.mediaFile);
+            }
+          }
+        }
+      };
+
+      if (this.activeSession) {
+        for (const m of this.activeSession.messages) {
+          for (const img of m.images || []) {
+            if (img.mediaFile) referenced.add(img.mediaFile);
+            const safeImgId = img.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+            referenced.add(safeImgId);
+          }
+          for (const tc of m.toolCalls || []) {
+            for (const img of tc.images || []) {
+              if (img.mediaFile) referenced.add(img.mediaFile);
+              const safeImgId = img.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+              referenced.add(safeImgId);
+            }
+          }
+        }
+      }
+
+      const sessionFiles = fs
+        .readdirSync(this.sessionsDir)
+        .filter((f) => f.endsWith('.json'));
+      for (const f of sessionFiles) {
+        try {
+          const raw = JSON.parse(
+            fs.readFileSync(path.join(this.sessionsDir, f), 'utf8')
+          );
+          collectFromSession(raw);
+        } catch {
+          // If any session file is temporarily unreadable, abort GC conservatively
+          return 0;
+        }
+      }
+
+      const now = Date.now();
+      for (const mediaName of fs.readdirSync(this.mediaDir)) {
+        const stem = path.parse(mediaName).name;
+        if (referenced.has(mediaName) || referenced.has(stem)) continue;
+        const fp = path.join(this.mediaDir, mediaName);
+        try {
+          const st = fs.statSync(fp);
+          if (st.isFile() && now - st.mtimeMs >= minAgeMs) {
+            fs.unlinkSync(fp);
+            removed++;
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      // Also clean up old temporary files in globalStorage/renders (> 1 hour)
+      const rendersDir = path.join(this.rootDir, 'renders');
+      if (fs.existsSync(rendersDir)) {
+        for (const rf of fs.readdirSync(rendersDir)) {
+          const rfp = path.join(rendersDir, rf);
+          try {
+            const st = fs.statSync(rfp);
+            if (st.isFile() && now - st.mtimeMs >= minAgeMs) {
+              fs.unlinkSync(rfp);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return removed;
   }
 
   private loadOrMigrateSettings(): PersistedSettings {
@@ -141,6 +349,7 @@ export class PrismStorage {
       permissionMode: 'ask_important',
       autoLoadProjectRules: true,
       obsidianExportDir: detectDefaultObsidianDir(),
+      sttSettings: { model: 'small', language: 'pl', autoSend: false },
     };
     atomicWriteJson(this.settingsFile, fresh);
     return fresh;
@@ -218,6 +427,17 @@ export class PrismStorage {
         parsed.obsidianExportDir.trim()
           ? parsed.obsidianExportDir
           : detectDefaultObsidianDir(),
+      sttSettings: {
+        model: ['base', 'small', 'medium', 'large-v3-turbo'].includes(
+          parsed.sttSettings?.model
+        )
+          ? parsed.sttSettings.model
+          : 'small',
+        language: ['pl', 'auto', 'en'].includes(parsed.sttSettings?.language)
+          ? parsed.sttSettings.language
+          : 'pl',
+        autoSend: Boolean(parsed.sttSettings?.autoSend),
+      },
     };
   }
 
@@ -264,25 +484,10 @@ export class PrismStorage {
           mimeType: img.mimeType,
           sourcePath: img.sourcePath,
         };
-        if (img.dataUrl && img.dataUrl.startsWith('data:')) {
-          const match = /^data:([^;]+);base64,(.+)$/s.exec(img.dataUrl);
-          if (match) {
-            const ext = match[1].split('/')[1]?.replace(/[^a-z0-9]/gi, '') || 'png';
-            const safeImgId = img.id.replace(/[^a-zA-Z0-9_-]/g, '_');
-            const mediaName = `${safeImgId}.${ext}`;
-            const mediaPath = path.join(this.mediaDir, mediaName);
-            if (!fs.existsSync(mediaPath)) {
-              try {
-                fs.writeFileSync(mediaPath, Buffer.from(match[2], 'base64'));
-              } catch {
-                // fallback to inline if disk write fails
-                ref.dataUrl = img.dataUrl;
-                return ref;
-              }
-            }
-            ref.mediaFile = mediaName;
-            return ref;
-          }
+        const mediaName = this.ensureImageExternalized(img);
+        if (mediaName) {
+          ref.mediaFile = mediaName;
+          return ref;
         }
         ref.dataUrl = img.dataUrl;
         return ref;
@@ -300,12 +505,20 @@ export class PrismStorage {
   }
 
   private hydrateImagesInSession(session: ChatSession): ChatSession {
+    // Share hydrated ImageAttachment instances by ID so duplicated message/tool references
+    // don't double-read or double-allocate multi-MB base64 strings in memory.
+    const hydratedById = new Map<string, ImageAttachment>();
+
     const hydrateList = (
       imgs?: StoredImageRef[]
     ): ImageAttachment[] | undefined => {
       if (!imgs || imgs.length === 0) return undefined;
       const out: ImageAttachment[] = [];
       for (const img of imgs) {
+        if (img.id && hydratedById.has(img.id)) {
+          out.push(hydratedById.get(img.id)!);
+          continue;
+        }
         let dataUrl = img.dataUrl || '';
         if (!dataUrl && img.mediaFile) {
           const mediaPath = path.join(this.mediaDir, img.mediaFile);
@@ -319,13 +532,16 @@ export class PrismStorage {
           }
         }
         if (dataUrl) {
-          out.push({
+          const hydrated: ImageAttachment = {
             id: img.id,
             name: img.name,
             mimeType: img.mimeType || 'image/png',
             dataUrl,
             sourcePath: img.sourcePath,
-          });
+            mediaFile: img.mediaFile,
+          };
+          if (img.id) hydratedById.set(img.id, hydrated);
+          out.push(hydrated);
         }
       }
       return out.length > 0 ? out : undefined;
@@ -348,13 +564,29 @@ export class PrismStorage {
 
   private writeSessionFile(session: ChatSession): void {
     try {
+      const fp = this.sessionFilePath(session.id);
       const dehydrated = {
         ...session,
         messages: session.messages.map((m) =>
           this.externalizeImagesInMessage(m)
         ),
       };
-      atomicWriteJson(this.sessionFilePath(session.id), dehydrated);
+      atomicWriteJson(fp, dehydrated);
+      try {
+        const st = fs.statSync(fp);
+        this.summaryCache.set(path.basename(fp), {
+          mtimeMs: st.mtimeMs,
+          summary: {
+            id: session.id,
+            title: session.title,
+            createdAt: session.createdAt,
+            updatedAt: session.updatedAt,
+            messageCount: session.messages.length,
+          },
+        });
+      } catch {
+        // ignore stat failure
+      }
     } catch (err) {
       console.error(`BlokChat writeSessionFile(${session.id}) failed:`, err);
     }
@@ -401,19 +633,34 @@ export class PrismStorage {
     try {
       const files = fs
         .readdirSync(this.sessionsDir)
-        .filter((f) => f.endsWith('.json'));
+        .filter((f) => f.endsWith('.json') && !f.includes('.tmp.'));
+      const seenFiles = new Set<string>(files);
+      for (const cachedFile of Array.from(this.summaryCache.keys())) {
+        if (!seenFiles.has(cachedFile)) {
+          this.summaryCache.delete(cachedFile);
+        }
+      }
+
       for (const f of files) {
         const fp = path.join(this.sessionsDir, f);
         try {
+          const st = fs.statSync(fp);
+          const cached = this.summaryCache.get(f);
+          if (cached && cached.mtimeMs === st.mtimeMs) {
+            summaries.push({ ...cached.summary });
+            continue;
+          }
           const raw = JSON.parse(fs.readFileSync(fp, 'utf8'));
           if (!raw?.id) continue;
-          summaries.push({
+          const summary: SessionSummary = {
             id: String(raw.id),
             title: String(raw.title || 'Nowa rozmowa'),
             createdAt: Number(raw.createdAt) || 0,
             updatedAt: Number(raw.updatedAt) || 0,
             messageCount: Array.isArray(raw.messages) ? raw.messages.length : 0,
-          });
+          };
+          this.summaryCache.set(f, { mtimeMs: st.mtimeMs, summary });
+          summaries.push({ ...summary });
         } catch {
           // skip unreadable session file without deleting it
         }
@@ -443,11 +690,48 @@ export class PrismStorage {
   private saveSettings(): void {
     try {
       const cutoff = Date.now() - RETENTION_MS;
-      if (this.settings.usageLog.length > 0) {
-        this.settings.usageLog = this.settings.usageLog.filter(
-          (e) => e.timestamp >= cutoff
-        );
+      // Merge usageLog with disk so multiple VS Code windows never overwrite each other's 5h/7d usage stats
+      let mergedUsage = [...this.settings.usageLog];
+      if (fs.existsSync(this.settingsFile)) {
+        try {
+          const onDisk = JSON.parse(fs.readFileSync(this.settingsFile, 'utf8'));
+          if (Array.isArray(onDisk?.usageLog)) {
+            const seenKeys = new Set(
+              mergedUsage.map(
+                (e) =>
+                  e.id || `${e.timestamp}:${e.modelKey}:${e.totalTokens}`
+              )
+            );
+            for (const rawEv of onDisk.usageLog) {
+              const ts = Number(rawEv?.timestamp) || 0;
+              if (ts < cutoff) continue;
+              const key =
+                rawEv?.id ||
+                `${ts}:${rawEv?.modelKey || ''}:${Number(rawEv?.totalTokens) || 0}`;
+              if (!seenKeys.has(key)) {
+                seenKeys.add(key);
+                mergedUsage.push({
+                  id: rawEv?.id ? String(rawEv.id) : undefined,
+                  timestamp: ts,
+                  providerId: (rawEv.providerId || 'local') as ProviderVendor,
+                  modelKey: String(rawEv.modelKey || ''),
+                  modelId: String(rawEv.modelId || ''),
+                  modelName: String(rawEv.modelName || rawEv.modelId || ''),
+                  inputTokens: Number(rawEv.inputTokens) || 0,
+                  outputTokens: Number(rawEv.outputTokens) || 0,
+                  totalTokens: Number(rawEv.totalTokens) || 0,
+                  costUsd: Number(rawEv.costUsd) || 0,
+                });
+              }
+            }
+          }
+        } catch {
+          // ignore transient read error during merge
+        }
       }
+      this.settings.usageLog = mergedUsage
+        .filter((e) => e.timestamp >= cutoff)
+        .sort((a, b) => a.timestamp - b.timestamp);
       atomicWriteJson(this.settingsFile, this.settings);
     } catch (err) {
       console.error('BlokChat saveSettings failed:', err);
@@ -484,9 +768,7 @@ export class PrismStorage {
     return out;
   }
 
-  async getProviderApiKey(provider: ProviderConfig): Promise<string> {
-    const k = await this.context.secrets.get(provider.apiKeySecretName);
-    if (k) return k;
+  private getLegacySecretName(providerId: ProviderVendor): string {
     const legacyMap: Record<ProviderVendor, string> = {
       local: 'prism.apikey.local-qwen',
       anthropic: 'prism.apikey.anthropic',
@@ -494,7 +776,16 @@ export class PrismStorage {
       openrouter: 'prism.apikey.openrouter',
       openai: 'prism.apikey.openai',
     };
-    return (await this.context.secrets.get(legacyMap[provider.id])) || '';
+    return legacyMap[providerId];
+  }
+
+  async getProviderApiKey(provider: ProviderConfig): Promise<string> {
+    const k = await this.context.secrets.get(provider.apiKeySecretName);
+    if (k) return k;
+    return (
+      (await this.context.secrets.get(this.getLegacySecretName(provider.id))) ||
+      ''
+    );
   }
 
   async setProviderApiKey(
@@ -502,10 +793,13 @@ export class PrismStorage {
     apiKey: string
   ): Promise<void> {
     const provider = this.getProvider(providerId);
+    const legacyName = this.getLegacySecretName(providerId);
     if (!apiKey.trim()) {
       await this.context.secrets.delete(provider.apiKeySecretName);
+      await this.context.secrets.delete(legacyName);
     } else {
       await this.context.secrets.store(provider.apiKeySecretName, apiKey.trim());
+      await this.context.secrets.delete(legacyName);
     }
   }
 
@@ -532,8 +826,14 @@ export class PrismStorage {
     const p = this.getProvider(providerId);
     const cleanId = modelId.trim();
     const existing = p.models.find((m) => m.id === cleanId);
-    if (existing) return existing;
-    const model = makeModel(providerId, cleanId, (name || cleanId).trim());
+    if (existing) {
+      existing.isCustom = true;
+      this.saveSettings();
+      return existing;
+    }
+    const model = makeModel(providerId, cleanId, (name || cleanId).trim(), {
+      isCustom: true,
+    });
     p.models.unshift(model);
     this.saveSettings();
     return model;
@@ -654,10 +954,37 @@ export class PrismStorage {
     this.saveSettings();
   }
 
+  getSttSettings(): SttSettings {
+    return this.settings.sttSettings;
+  }
+
+  setSttSettings(next: Partial<SttSettings>): void {
+    const cur = this.settings.sttSettings;
+    this.settings.sttSettings = {
+      model: ['base', 'small', 'medium', 'large-v3-turbo'].includes(
+        String(next.model)
+      )
+        ? (next.model as SttSettings['model'])
+        : cur.model,
+      language: ['pl', 'auto', 'en'].includes(String(next.language))
+        ? (next.language as SttSettings['language'])
+        : cur.language,
+      autoSend:
+        next.autoSend !== undefined ? Boolean(next.autoSend) : cur.autoSend,
+    };
+    this.saveSettings();
+  }
+
   // Usage Tracking (5h & 7d rolling windows + per-model breakdown)
   recordUsage(event: UsageEvent, claudeRateLimit?: ApiRateLimitInfo): void {
     if (event.totalTokens > 0 || event.inputTokens > 0 || event.outputTokens > 0) {
-      this.settings.usageLog.push(event);
+      const withId: UsageEvent = {
+        ...event,
+        id:
+          event.id ||
+          `u-${event.timestamp}-${Math.random().toString(36).slice(2, 7)}`,
+      };
+      this.settings.usageLog.push(withId);
     }
     if (claudeRateLimit) {
       this.settings.claudeRateLimit = claudeRateLimit;
@@ -674,7 +1001,12 @@ export class PrismStorage {
         (e) => e.timestamp < cutoff
       );
     }
-    this.saveSettings();
+    // Persist directly without re-merging cleared events back from disk
+    try {
+      atomicWriteJson(this.settingsFile, this.settings);
+    } catch (err) {
+      console.error('BlokChat resetUsage save failed:', err);
+    }
   }
 
   getUsageDashboard(): UsageDashboardSnapshot {
@@ -838,10 +1170,14 @@ export class PrismStorage {
   deleteSession(id: string): ChatSession {
     try {
       const fp = this.sessionFilePath(id);
+      this.summaryCache.delete(path.basename(fp));
       if (fs.existsSync(fp)) fs.unlinkSync(fp);
     } catch {
       // ignore
     }
+    setTimeout(() => {
+      this.pruneOrphanedMediaFiles(60 * 1000);
+    }, 500);
 
     if (this.activeSession?.id === id) {
       const remaining = this.listSessionSummaries().filter((s) => s.id !== id);
@@ -880,27 +1216,42 @@ export class PrismStorage {
 }
 
 function detectDefaultObsidianDir(): string {
-  const candidates = [
+  // Automatically discover the user's local Obsidian vault from Obsidian's official app registry
+  // without hardcoding personal directory names.
+  const home = process.env.USERPROFILE || process.env.HOME || '';
+  const configCandidates = [
+    path.join(process.env.APPDATA || '', 'obsidian', 'obsidian.json'),
+    path.join(home, '.config', 'obsidian', 'obsidian.json'),
     path.join(
-      process.env.USERPROFILE || '',
-      'OneDrive',
-      'Документи',
-      'Drugi mozg',
-      'Projekty'
-    ),
-    path.join(
-      process.env.USERPROFILE || '',
-      'OneDrive',
-      'Dokumenty',
-      'Drugi mozg',
-      'Projekty'
+      home,
+      'Library',
+      'Application Support',
+      'obsidian',
+      'obsidian.json'
     ),
   ];
-  for (const c of candidates) {
+
+  for (const cfgPath of configCandidates) {
     try {
-      if (c && fs.existsSync(c)) return c;
+      if (!cfgPath || !fs.existsSync(cfgPath)) continue;
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      const vaults = parsed?.vaults;
+      if (!vaults || typeof vaults !== 'object') continue;
+      const entries = Object.values<any>(vaults).filter(
+        (v) => typeof v?.path === 'string' && fs.existsSync(v.path)
+      );
+      if (entries.length === 0) continue;
+      // Prefer currently open or most recently updated vault
+      entries.sort(
+        (a, b) =>
+          (b.open ? 1 : 0) - (a.open ? 1 : 0) ||
+          (Number(b.ts) || 0) - (Number(a.ts) || 0)
+      );
+      const vaultRoot = String(entries[0].path);
+      const projectsSubdir = path.join(vaultRoot, 'Projekty');
+      return fs.existsSync(projectsSubdir) ? projectsSubdir : vaultRoot;
     } catch {
-      // ignore
+      // ignore unreadable obsidian config
     }
   }
   return '';
@@ -983,3 +1334,5 @@ function computeWindow(
     nextResetAt,
   };
 }
+
+export { PrismStorage as BlokStorage };

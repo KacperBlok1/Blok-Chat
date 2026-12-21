@@ -1,7 +1,8 @@
-import { ChildProcessWithoutNullStreams, spawn } from 'child_process';
+import { ChildProcessWithoutNullStreams } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { estimateTokens } from './defaults';
+import { killProcessTree, spawnCrossPlatform } from './processUtils';
 import {
   ImageAttachment,
   McpServerConfig,
@@ -15,31 +16,44 @@ interface PendingRequest {
   timer: NodeJS.Timeout;
 }
 
+const MAX_STDIO_LINE_BUFFER_CHARS = 32 * 1024 * 1024;
+const MAX_TOOLS_LIST_PAGES = 20;
+
 class StdioMcpClient {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private nextId = 1;
   private buffer = '';
   private stderrLog = '';
+  private intentionalDisconnect = false;
   private pending = new Map<number, PendingRequest>();
 
-  constructor(private readonly config: McpServerConfig) {}
+  constructor(
+    private readonly config: McpServerConfig,
+    private readonly onUnexpectedExit?: (errorMessage: string) => void
+  ) {}
+
+  isAlive(): boolean {
+    return Boolean(
+      this.proc &&
+        this.proc.exitCode === null &&
+        this.proc.signalCode === null &&
+        this.proc.stdin.writable
+    );
+  }
 
   async connect(): Promise<McpToolInfo[]> {
-    const isWin = process.platform === 'win32';
+    this.intentionalDisconnect = false;
     const cmd = this.config.command;
     const args = this.config.args || [];
 
-    // On Windows, commands like npx/cmd or batch shims need shell if not .exe,
-    // while uv/python/node spawn directly cleanly without a console window.
-    const needsShell =
-      isWin && /\.(cmd|bat)$/i.test(cmd);
-
-    this.proc = spawn(cmd, args, {
+    this.proc = spawnCrossPlatform(cmd, args, {
       cwd: this.config.cwd || undefined,
       env: { ...process.env, ...(this.config.env || {}) },
-      stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-      shell: needsShell,
+    });
+
+    this.proc.stdin.on('error', () => {
+      // Prevent unhandled EPIPE if child process exits before stdin write finishes
     });
 
     this.proc.stdout.setEncoding('utf8');
@@ -58,12 +72,12 @@ class StdioMcpClient {
       const detail = this.stderrLog.trim()
         ? `\n${this.stderrLog.trim().slice(-600)}`
         : '';
-      this.rejectAll(
-        new Error(
-          `Serwer MCP "${this.config.id}" zakończył działanie (code=${code}, signal=${signal}).${detail}`
-        )
-      );
+      const errMsg = `Serwer MCP "${this.config.id}" zakończył działanie (code=${code}, signal=${signal}).${detail}`;
+      this.rejectAll(new Error(errMsg));
       this.proc = null;
+      if (!this.intentionalDisconnect) {
+        this.onUnexpectedExit?.(errMsg);
+      }
     });
 
     const initTimeoutMs = Math.max((this.config.timeoutSeconds || 120) * 1000, 90_000);
@@ -73,15 +87,31 @@ class StdioMcpClient {
       {
         protocolVersion: '2024-11-05',
         capabilities: {},
-        clientInfo: { name: 'blok-chat', version: '1.0.0' },
+        clientInfo: { name: 'blok-chat', version: '1.7.0' },
       },
       initTimeoutMs
     );
 
     this.notify('notifications/initialized', {});
 
-    const toolsResp = await this.request('tools/list', {}, 30_000);
-    const rawTools = Array.isArray(toolsResp?.tools) ? toolsResp.tools : [];
+    const rawTools: any[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < MAX_TOOLS_LIST_PAGES; page++) {
+      const params: Record<string, unknown> = cursor ? { cursor } : {};
+      const toolsResp = await this.request('tools/list', params, 30_000);
+      if (Array.isArray(toolsResp?.tools)) {
+        rawTools.push(...toolsResp.tools);
+      }
+      if (
+        typeof toolsResp?.nextCursor === 'string' &&
+        toolsResp.nextCursor &&
+        toolsResp.nextCursor !== cursor
+      ) {
+        cursor = toolsResp.nextCursor;
+      } else {
+        break;
+      }
+    }
 
     return rawTools.map((t: any): McpToolInfo => {
       const inputSchema =
@@ -109,6 +139,7 @@ class StdioMcpClient {
     args: Record<string, unknown>,
     signal?: AbortSignal
   ): Promise<{ text: string; images: ImageAttachment[]; isError: boolean }> {
+    const callStartedAt = Date.now();
     const timeoutMs = (this.config.timeoutSeconds || 120) * 1000;
     const result = await this.request(
       'tools/call',
@@ -117,6 +148,7 @@ class StdioMcpClient {
       signal
     );
 
+    const isError = Boolean(result?.isError);
     const content = Array.isArray(result?.content) ? result.content : [];
     const textParts: string[] = [];
     const images: ImageAttachment[] = [];
@@ -142,18 +174,35 @@ class StdioMcpClient {
 
     const combinedText = textParts.join('\n').trim();
 
-    // Also inspect tool text & args for rendered image file paths (e.g. Blender render_viewport_to_path)
-    const candidateStrings = [combinedText];
-    if (args && typeof args === 'object') {
-      for (const v of Object.values(args)) {
-        if (typeof v === 'string') candidateStrings.push(v);
+    // Only extract rendered local image file paths when the tool call succeeded
+    if (!isError) {
+      const foundPaths = new Set<string>(extractLocalImagePaths(combinedText));
+      // Also check explicit output file path args (e.g. output_path in render_viewport_to_path),
+      // provided the file was actually written/updated during this call.
+      if (args && typeof args === 'object') {
+        for (const [k, v] of Object.entries(args)) {
+          if (
+            typeof v === 'string' &&
+            /(?:output_path|file_?path|save_?path|image_?path|^path$)/i.test(k)
+          ) {
+            for (const p of extractLocalImagePaths(v)) {
+              try {
+                const st = fs.statSync(p);
+                if (st.mtimeMs >= callStartedAt - 2000) {
+                  foundPaths.add(p);
+                }
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
       }
-    }
-    const foundPaths = extractLocalImagePaths(candidateStrings.join('\n'));
-    for (const imgPath of foundPaths) {
-      if (images.some((i) => i.sourcePath === imgPath)) continue;
-      const loaded = loadLocalImageAsAttachment(imgPath);
-      if (loaded) images.push(loaded);
+      for (const imgPath of foundPaths) {
+        if (images.some((i) => i.sourcePath === imgPath)) continue;
+        const loaded = loadLocalImageAsAttachment(imgPath);
+        if (loaded) images.push(loaded);
+      }
     }
 
     return {
@@ -163,19 +212,17 @@ class StdioMcpClient {
           ? `[Zwrócono ${images.length} obraz(y) z narzędzia ${toolName}]`
           : JSON.stringify(result)),
       images,
-      isError: Boolean(result?.isError),
+      isError,
     };
   }
 
-  disconnect(): void {
+  disconnect(sync = false): void {
+    this.intentionalDisconnect = true;
     this.rejectAll(new Error('Serwer MCP rozłączony.'));
     if (this.proc) {
-      try {
-        this.proc.kill();
-      } catch {
-        // ignore
-      }
+      const proc = this.proc;
       this.proc = null;
+      killProcessTree(proc, { sync });
     }
   }
 
@@ -245,8 +292,30 @@ class StdioMcpClient {
     });
   }
 
+  private sendRawJsonRpc(payloadObj: Record<string, unknown>): void {
+    if (!this.proc || !this.proc.stdin.writable) return;
+    try {
+      this.proc.stdin.write(JSON.stringify(payloadObj) + '\n', 'utf8');
+    } catch {
+      // ignore EPIPE
+    }
+  }
+
   private onData(chunk: string): void {
     this.buffer += chunk;
+    if (
+      this.buffer.length > MAX_STDIO_LINE_BUFFER_CHARS &&
+      this.buffer.indexOf('\n') === -1
+    ) {
+      this.buffer = '';
+      this.rejectAll(
+        new Error(
+          `Serwer MCP "${this.config.id}" przekroczył limit bufora stdout (32 MB bez znaku nowej linii).`
+        )
+      );
+      return;
+    }
+
     let newlineIdx: number;
     while ((newlineIdx = this.buffer.indexOf('\n')) !== -1) {
       const line = this.buffer.slice(0, newlineIdx).trim();
@@ -259,7 +328,9 @@ class StdioMcpClient {
         // Ignore non-JSON log lines printed to stdout
         continue;
       }
-      if (typeof msg.id === 'number' && this.pending.has(msg.id)) {
+
+      // 1. Response to a client request
+      if (typeof msg.id === 'number' && !msg.method && this.pending.has(msg.id)) {
         const entry = this.pending.get(msg.id)!;
         this.pending.delete(msg.id);
         clearTimeout(entry.timer);
@@ -269,6 +340,32 @@ class StdioMcpClient {
           );
         } else {
           entry.resolve(msg.result);
+        }
+        continue;
+      }
+
+      // 2. Incoming JSON-RPC request from the MCP server (e.g. ping, roots/list)
+      if (
+        (typeof msg.id === 'number' || typeof msg.id === 'string') &&
+        typeof msg.method === 'string'
+      ) {
+        if (msg.method === 'ping') {
+          this.sendRawJsonRpc({ jsonrpc: '2.0', id: msg.id, result: {} });
+        } else if (msg.method === 'roots/list') {
+          this.sendRawJsonRpc({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { roots: [] },
+          });
+        } else {
+          this.sendRawJsonRpc({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: {
+              code: -32601,
+              message: `Method not supported by Blok-Chat client: ${msg.method}`,
+            },
+          });
         }
       }
     }
@@ -286,18 +383,35 @@ class StdioMcpClient {
 export function extractLocalImagePaths(text: string): string[] {
   if (!text) return [];
   const results = new Set<string>();
-  // Match Windows absolute paths (C:\...\file.png or C:/.../file.png) and POSIX paths (/.../file.png)
+  // Match Windows absolute paths (C:\...\file.png or C:/.../file.png)
   const winRegex = /([A-Za-z]:[\\/][^"'\r\n<>|*?\t]+?\.(?:png|jpg|jpeg|webp))/gi;
-  const posixRegex = /(?:^|[\s"'=(])(\/[^"'\r\n<>|*?\t]+?\.(?:png|jpg|jpeg|webp))/gi;
-
   let m: RegExpExecArray | null;
   while ((m = winRegex.exec(text)) !== null) {
     const cleaned = m[1].replace(/\\\\/g, '\\').trim();
-    if (fs.existsSync(cleaned)) results.add(cleaned);
+    try {
+      if (fs.existsSync(cleaned) && fs.statSync(cleaned).isFile()) {
+        results.add(cleaned);
+      }
+    } catch {
+      // ignore
+    }
   }
-  while ((m = posixRegex.exec(text)) !== null) {
-    const cleaned = m[1].trim();
-    if (fs.existsSync(cleaned)) results.add(cleaned);
+
+  // Only match POSIX `/...` paths on non-Windows platforms so relative URLs like `/img/a.png`
+  // never accidentally resolve against the current Windows drive root (`C:\img\a.png`).
+  if (process.platform !== 'win32') {
+    const posixRegex =
+      /(?:^|[\s"'=(])(\/[^"'\r\n<>|*?\t]+?\.(?:png|jpg|jpeg|webp))/gi;
+    while ((m = posixRegex.exec(text)) !== null) {
+      const cleaned = m[1].trim();
+      try {
+        if (fs.existsSync(cleaned) && fs.statSync(cleaned).isFile()) {
+          results.add(cleaned);
+        }
+      } catch {
+        // ignore
+      }
+    }
   }
   return Array.from(results);
 }
@@ -336,9 +450,31 @@ export interface QualifiedMcpTool extends McpToolInfo {
   qualifiedName: string;
 }
 
+function mcpRuntimeSignature(cfg: McpServerConfig): string {
+  return JSON.stringify({
+    command: cfg.command,
+    args: cfg.args || [],
+    cwd: cfg.cwd || '',
+    env: cfg.env || {},
+    timeoutSeconds: cfg.timeoutSeconds || 120,
+  });
+}
+
+export function sanitizeMcpServerPrefix(serverId: string): string {
+  let clean = serverId
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .replace(/_{2,}/g, '_')
+    .replace(/^_+|_+$/g, '');
+  if (!clean || /^ws$/i.test(clean)) {
+    clean = `mcp_${clean || 'srv'}`;
+  }
+  return clean;
+}
+
 export class McpManager {
   private clients = new Map<string, StdioMcpClient>();
   private states = new Map<string, McpServerState>();
+  private runtimeSigs = new Map<string, string>();
   private configs: McpServerConfig[] = [];
   private onChangeCallback?: () => void;
 
@@ -348,6 +484,12 @@ export class McpManager {
 
   private emitChange(): void {
     this.onChangeCallback?.();
+  }
+
+  isClientConnected(id: string): boolean {
+    const client = this.clients.get(id);
+    const st = this.states.get(id);
+    return Boolean(client && client.isAlive() && st?.status === 'connected');
   }
 
   syncConfigs(configs: McpServerConfig[]): void {
@@ -362,7 +504,7 @@ export class McpManager {
       }
     }
 
-    // Ensure state entries exist & auto-connect newly enabled servers
+    // Ensure state entries exist & auto-connect newly enabled or reconfigured servers
     for (const cfg of this.configs) {
       if (!this.states.has(cfg.id)) {
         this.states.set(cfg.id, {
@@ -373,7 +515,13 @@ export class McpManager {
       }
       if (cfg.enabled) {
         const st = this.states.get(cfg.id);
-        if (!this.clients.has(cfg.id) && st?.status !== 'connecting') {
+        const nextSig = mcpRuntimeSignature(cfg);
+        const prevSig = this.runtimeSigs.get(cfg.id);
+        const configChanged = prevSig !== undefined && prevSig !== nextSig;
+        if (
+          configChanged ||
+          (!this.clients.has(cfg.id) && st?.status !== 'connecting')
+        ) {
           void this.connectServer(cfg);
         }
       }
@@ -383,15 +531,37 @@ export class McpManager {
     for (const id of Array.from(this.states.keys())) {
       if (!this.configs.some((c) => c.id === id)) {
         this.states.delete(id);
+        this.runtimeSigs.delete(id);
       }
     }
     this.emitChange();
   }
 
   async connectServer(config: McpServerConfig): Promise<void> {
+    const existingIdx = this.configs.findIndex((c) => c.id === config.id);
+    if (existingIdx >= 0) {
+      this.configs[existingIdx] = { ...config };
+    } else {
+      this.configs.push({ ...config });
+    }
     this.disconnectServer(config.id, false);
-    const client = new StdioMcpClient(config);
+    const sig = mcpRuntimeSignature(config);
+    let clientRef: StdioMcpClient | null = null;
+    const client = new StdioMcpClient(config, (unexpectedErr) => {
+      if (this.clients.get(config.id) !== clientRef) return;
+      this.clients.delete(config.id);
+      const prevTools = this.states.get(config.id)?.tools || [];
+      this.states.set(config.id, {
+        id: config.id,
+        status: 'error',
+        error: unexpectedErr,
+        tools: prevTools,
+      });
+      this.emitChange();
+    });
+    clientRef = client;
     this.clients.set(config.id, client);
+    this.runtimeSigs.set(config.id, sig);
     this.states.set(config.id, {
       id: config.id,
       status: 'connecting',
@@ -401,6 +571,10 @@ export class McpManager {
 
     try {
       const tools = await client.connect();
+      if (this.clients.get(config.id) !== client) {
+        client.disconnect();
+        return;
+      }
       this.states.set(config.id, {
         id: config.id,
         status: 'connected',
@@ -408,6 +582,9 @@ export class McpManager {
       });
     } catch (err: any) {
       client.disconnect();
+      if (this.clients.get(config.id) !== client) {
+        return;
+      }
       this.clients.delete(config.id);
       this.states.set(config.id, {
         id: config.id,
@@ -419,10 +596,10 @@ export class McpManager {
     this.emitChange();
   }
 
-  disconnectServer(id: string, emit = true): void {
+  disconnectServer(id: string, emit = true, sync = false): void {
     const client = this.clients.get(id);
     if (client) {
-      client.disconnect();
+      client.disconnect(sync);
       this.clients.delete(id);
     }
     const existing = this.states.get(id);
@@ -460,14 +637,17 @@ export class McpManager {
         ) {
           continue;
         }
-        const safeServer = cfg.id.replace(/[^a-zA-Z0-9_-]/g, '_');
-        const safeTool = tool.name.replace(/[^a-zA-Z0-9_-]/g, '_');
+        const safeServer = sanitizeMcpServerPrefix(cfg.id);
+        const safeTool = tool.name
+          .replace(/[^a-zA-Z0-9_-]/g, '_')
+          .replace(/_{2,}/g, '_');
         out.push({
           ...tool,
           qualifiedName: `${safeServer}__${safeTool}`,
         });
       }
     }
+    out.sort((a, b) => a.qualifiedName.localeCompare(b.qualifiedName));
     return out;
   }
 
@@ -532,7 +712,7 @@ export class McpManager {
 
   dispose(): void {
     for (const id of Array.from(this.clients.keys())) {
-      this.disconnectServer(id, false);
+      this.disconnectServer(id, false, true);
     }
   }
 }

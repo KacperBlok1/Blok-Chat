@@ -7,6 +7,20 @@ export type ProviderVendor =
   | 'openai';
 export type PermissionMode = 'ask_all' | 'ask_important' | 'bypass';
 export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high' | 'max';
+export type SttModelSize = 'base' | 'small' | 'medium' | 'large-v3-turbo';
+export type SttLanguage = 'pl' | 'auto' | 'en';
+
+export interface SttSettings {
+  model: SttModelSize;
+  language: SttLanguage;
+  autoSend: boolean;
+}
+
+export interface SttStatus {
+  state: 'idle' | 'recording' | 'transcribing';
+  startedAt?: number;
+  message?: string;
+}
 
 export interface CatalogModel {
   /** Composite key: `${providerId}::${id}` */
@@ -20,6 +34,7 @@ export interface CatalogModel {
   supportsThinking: boolean;
   inputPricePerMillion?: number;
   outputPricePerMillion?: number;
+  isCustom?: boolean;
 }
 
 export interface ProviderConfig {
@@ -44,6 +59,12 @@ export interface SamplingSettings {
   thinkingLevel: ThinkingLevel;
 }
 
+export interface McpToolPreset {
+  id: string;
+  name: string;
+  tools: string[];
+}
+
 export interface McpServerConfig {
   id: string;
   command: string;
@@ -52,6 +73,7 @@ export interface McpServerConfig {
   cwd?: string;
   enabled: boolean;
   enabledTools?: string[] | null;
+  presets?: McpToolPreset[];
   timeoutSeconds?: number;
 }
 
@@ -76,11 +98,12 @@ export interface ImageAttachment {
   mimeType: string;
   dataUrl: string;
   sourcePath?: string;
+  mediaFile?: string;
 }
 
 export interface ContextAttachment {
   id: string;
-  kind: 'selection' | 'file' | 'problems';
+  kind: 'selection' | 'file' | 'problems' | 'folder' | 'git';
   label: string;
   filePath?: string;
   language?: string;
@@ -141,6 +164,15 @@ export interface ActivityStep {
   toolCallId?: string;
 }
 
+export interface CompactionMeta {
+  beforeTokens: number;
+  afterTokens: number;
+  compactedMessagesCount: number;
+  keptRecentMessagesCount: number;
+  touchedFiles: string[];
+  focusInstruction?: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -151,8 +183,11 @@ export interface ChatMessage {
   attachments?: ContextAttachment[];
   toolCalls?: ToolCallRecord[];
   activityLog?: ActivityStep[];
+  reachedMaxSteps?: number;
   checkpoint?: FileCheckpointEntry[];
   checkpointReverted?: boolean;
+  isCompactionSummary?: boolean;
+  compactionMeta?: CompactionMeta;
   stats?: MessageStats;
   timestamp: number;
   error?: string;
@@ -179,6 +214,7 @@ export interface ApiRateLimitInfo {
 }
 
 export interface UsageEvent {
+  id?: string;
   timestamp: number;
   providerId: ProviderVendor;
   modelKey: string;
@@ -254,6 +290,8 @@ export interface StateSnapshot {
   projectRulesFile?: string;
   autoLoadProjectRules: boolean;
   obsidianExportDir: string;
+  sttSettings: SttSettings;
+  sttStatus: SttStatus;
   isGenerating: boolean;
   liveStatus: LiveStatus | null;
   isSyncingModels: boolean;

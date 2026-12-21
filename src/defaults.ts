@@ -1,12 +1,15 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { BLENDER_ESSENTIAL_TOOLS } from './sharedConstants';
 import {
   CatalogModel,
   McpServerConfig,
   ProviderConfig,
   SamplingSettings,
 } from './types';
+
+export { BLENDER_ESSENTIAL_TOOLS };
 
 export const DEFAULT_SYSTEM_PROMPT = `Jesteś precyzyjnym asystentem programistycznym i technicznym w VS Code (Blok-Chat).
 - Odpowiadaj konkretnie, bez lania wody, w języku użytkownika (domyślnie po polsku).
@@ -38,6 +41,7 @@ export function makeModel(
     supportsThinking: opts.supportsThinking ?? true,
     inputPricePerMillion: opts.inputPricePerMillion ?? 0,
     outputPricePerMillion: opts.outputPricePerMillion ?? 0,
+  isCustom: opts.isCustom,
   };
 }
 
@@ -205,16 +209,6 @@ export const DEFAULT_PROVIDERS: ProviderConfig[] = [
   },
 ];
 
-export const BLENDER_ESSENTIAL_TOOLS = [
-  'execute_blender_code',
-  'get_objects_summary',
-  'get_object_detail_summary',
-  'render_viewport_to_path',
-  'render_thumbnail_to_path',
-  'jump_to_view3d_object_by_name',
-  'search_api_docs',
-];
-
 export function estimateTokens(text: string): number {
   if (!text) return 0;
   return Math.ceil(text.length / 3.6);
@@ -231,7 +225,7 @@ export function estimateCostUsd(
   return (inputTokens * inPrice + outputTokens * outPrice) / 1_000_000;
 }
 
-export function detectDefaultMcpServers(): McpServerConfig[] {
+export function readClineMcpConfigs(defaultEnabled = false): McpServerConfig[] {
   const servers: McpServerConfig[] = [];
   const home = os.homedir();
 
@@ -256,17 +250,21 @@ export function detectDefaultMcpServers(): McpServerConfig[] {
         if (mcpServers && typeof mcpServers === 'object') {
           for (const [id, cfg] of Object.entries<any>(mcpServers)) {
             if (!cfg?.command) continue;
-            if (servers.some((s) => s.id === id)) continue;
-            servers.push({
+            if (/^(?:ws|workspace)$/i.test(id)) continue;
+            const existingIdx = servers.findIndex((s) => s.id === id);
+            const next: McpServerConfig = {
               id,
               command: String(cfg.command),
               args: Array.isArray(cfg.args) ? cfg.args.map(String) : [],
               env: cfg.env && typeof cfg.env === 'object' ? cfg.env : undefined,
               cwd: cfg.cwd ? String(cfg.cwd) : undefined,
-              enabled: false,
+              enabled: defaultEnabled,
               enabledTools: null,
-              timeoutSeconds: typeof cfg.timeout === 'number' ? cfg.timeout : 180,
-            });
+              timeoutSeconds:
+                typeof cfg.timeout === 'number' ? cfg.timeout : 180,
+            };
+            if (existingIdx >= 0) servers[existingIdx] = next;
+            else servers.push(next);
           }
         }
       }
@@ -274,6 +272,13 @@ export function detectDefaultMcpServers(): McpServerConfig[] {
       // Ignore malformed external config
     }
   }
+
+  return servers;
+}
+
+export function detectDefaultMcpServers(): McpServerConfig[] {
+  const servers = readClineMcpConfigs(false);
+  const home = os.homedir();
 
   if (!servers.some((s) => s.id === 'blender')) {
     const blenderDir = path.join(home, 'blender_mcp', 'mcp');

@@ -1,8 +1,5 @@
-import hljs from 'highlight.js/lib/common';
-import { Marked } from 'marked';
 import type {
   ActivityStep,
-  CatalogModel,
   ChatMessage,
   ContextAttachment,
   ImageAttachment,
@@ -11,8 +8,36 @@ import type {
   ProviderVendor,
   SamplingSettings,
   StateSnapshot,
+  SttLanguage,
+  SttModelSize,
+  SttSettings,
+  SttStatus,
   ToolCallRecord,
 } from '../types';
+import {
+  cssAttrEscape,
+  escapeHtml,
+  formatCompactTokens,
+  formatNum,
+  formatSttTimer,
+  IC,
+} from './icons';
+import {
+  codeBlockStore,
+  renderMarkdown,
+  sanitizeImageSrc,
+} from './markdown';
+import {
+  getAllSessionImages,
+  renderChatPromptPopover,
+  renderGroupedModelOptions,
+  renderLightboxModal,
+  renderMcpModal,
+  renderModelsAndSettingsModal,
+  renderObsidianModal,
+  renderPromptModal,
+  renderUsageModal,
+} from './modals';
 
 declare function acquireVsCodeApi(): {
   postMessage: (msg: any) => void;
@@ -22,91 +47,6 @@ declare function acquireVsCodeApi(): {
 
 const vscode = acquireVsCodeApi();
 
-// Clean monochrome SVG icons (Lucide-inspired, 1.65px stroke)
-const IC = {
-  sidebar: `<svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>`,
-  plus: `<svg class="ic" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`,
-  refresh: `<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`,
-  plug: `<svg class="ic" viewBox="0 0 24 24"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>`,
-  camera: `<svg class="ic" viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>`,
-  fileText: `<svg class="ic" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>`,
-  minimize: `<svg class="ic" viewBox="0 0 24 24"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`,
-  download: `<svg class="ic" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`,
-  sliders: `<svg class="ic" viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>`,
-  scissors: `<svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>`,
-  alert: `<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`,
-  image: `<svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>`,
-  terminal: `<svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>`,
-  send: `<svg class="ic" viewBox="0 0 24 24"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>`,
-  stop: `<svg class="ic" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>`,
-  edit: `<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`,
-  trash: `<svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>`,
-  cube: `<svg class="ic" viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>`,
-  x: `<svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`,
-  check: `<svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>`,
-  undo: `<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>`,
-  book: `<svg class="ic" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>`,
-};
-
-const marked = new Marked({ gfm: true, breaks: true });
-const codeBlockStore = new Map<string, { code: string; lang: string }>();
-
-function renderMarkdown(mdText: string, messageId: string): string {
-  if (!mdText) return '';
-  let blockIdx = 0;
-
-  const renderer = {
-    codespan(token: { text: string }) {
-      const raw = token.text || '';
-      const fileMatch =
-        /^([A-Za-z0-9_.\-/\\]+\.(?:ts|tsx|js|jsx|py|lua|luau|json|md|css|html|toml|yml|yaml|rs|go|cpp|c|h|cs|sql|sh|ps1))(?::(\d+))?$/.exec(
-          raw.trim()
-        );
-      if (fileMatch) {
-        const fp = fileMatch[1];
-        const ln = fileMatch[2] || '';
-        return `<code class="file-link-code" data-open-file="${escapeHtml(fp)}" ${ln ? `data-open-line="${ln}"` : ''} title="Kliknij, aby otworzyć w VS Code">${escapeHtml(raw)}</code>`;
-      }
-      return `<code>${escapeHtml(raw)}</code>`;
-    },
-    code(token: { text: string; lang?: string }) {
-      const lang = (token.lang || '').trim().split(/\s+/)[0] || '';
-      const rawCode = token.text || '';
-      const key = `${messageId}:${blockIdx++}`;
-      codeBlockStore.set(key, { code: rawCode, lang });
-
-      let highlighted = escapeHtml(rawCode);
-      try {
-        if (lang && hljs.getLanguage(lang)) {
-          highlighted = hljs.highlight(rawCode, { language: lang }).value;
-        } else if (rawCode.length < 15000) {
-          highlighted = hljs.highlightAuto(rawCode).value;
-        }
-      } catch {
-        // fallback
-      }
-
-      return `
-        <div class="code-block-wrap">
-          <div class="code-block-header">
-            <span class="code-block-lang">${escapeHtml(lang || 'text')}</span>
-            <div class="code-block-actions">
-              <button class="code-btn" data-code-action="copy" data-code-key="${key}">Kopiuj</button>
-              <button class="code-btn" data-code-action="insert" data-code-key="${key}">Wstaw</button>
-              <button class="code-btn" data-code-action="diff" data-code-key="${key}">Diff</button>
-              <button class="code-btn" data-code-action="newfile" data-code-key="${key}">Nowy plik</button>
-            </div>
-          </div>
-          <pre><code class="hljs">${highlighted}</code></pre>
-        </div>
-      `;
-    },
-  };
-
-  marked.use({ renderer: renderer as any });
-  return marked.parse(mdText) as string;
-}
-
 let appState: StateSnapshot | null = null;
 let sidebarOpen = false;
 let historyFilter = '';
@@ -115,7 +55,11 @@ let pendingAttachments: ContextAttachment[] = [];
 let draftText = '';
 let editingMessageId: string | null = null;
 let editingMessageDraft = '';
+let editingCompactionId: string | null = null;
+let editingCompactionDraft = '';
 let activeModal: null | 'mcp' | 'models' | 'prompt' | 'usage' | 'obsidian' = null;
+let chatPromptPopoverOpen = false;
+let chatPromptDraft = '';
 let lightboxImage: ImageAttachment | null = null;
 let lightboxCompareMode = false;
 let lightboxCompareLeftId: string | null = null;
@@ -128,6 +72,7 @@ let mentionIndex = 0;
 let mentionDebounce: number | null = null;
 let queuedMessages: Array<{
   id: string;
+  sessionId: string;
   text: string;
   images: ImageAttachment[];
   attachments: ContextAttachment[];
@@ -138,43 +83,17 @@ let toastInfo: { text: string; level: 'info' | 'warn' | 'error' } | null = null;
 let toastTimer: number | null = null;
 let openThinkingIds = new Set<string>();
 let openToolIds = new Set<string>();
+let openCompactIds = new Set<string>();
+let openArchiveIds = new Set<string>();
 let streamRenderScheduled = false;
+type StreamSlot = 'thinking' | 'activity' | 'images' | 'content';
+const dirtyStreamSlots = new Map<string, Set<StreamSlot>>();
 let lastRenderedSessionId: string | null = null;
+const MAX_UPLOAD_IMAGE_BYTES = 15 * 1024 * 1024;
 
 const root = document.getElementById('app')!;
 const appIconUri = root.getAttribute('data-icon-uri') || '';
 const appVersion = root.getAttribute('data-version') || '';
-
-function escapeHtml(s: string): string {
-  return String(s)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
-function formatNum(n: number): string {
-  return Math.round(n).toLocaleString('pl-PL');
-}
-
-function formatCompactTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
-  return String(n);
-}
-
-function formatResetCountdown(resetAt?: number): string {
-  if (!resetAt) return '—';
-  const diff = resetAt - Date.now();
-  if (diff <= 0) return 'teraz';
-  const totalMin = Math.ceil(diff / 60000);
-  const days = Math.floor(totalMin / (60 * 24));
-  const hours = Math.floor((totalMin % (60 * 24)) / 60);
-  const mins = totalMin % 60;
-  if (days > 0) return `${days}d ${hours}h`;
-  if (hours > 0) return `${hours}h ${mins}m`;
-  return `${mins}m`;
-}
 
 function showToast(text: string, level: 'info' | 'warn' | 'error' = 'info') {
   toastInfo = { text, level };
@@ -208,74 +127,116 @@ function forceScrollFeedToBottom() {
   if (feed) feed.scrollTop = feed.scrollHeight;
 }
 
-function scheduleStreamPatch(messageId: string) {
+function markStreamSlotsDirty(messageId: string, ...slots: StreamSlot[]) {
+  let set = dirtyStreamSlots.get(messageId);
+  if (!set) {
+    set = new Set<StreamSlot>();
+    dirtyStreamSlots.set(messageId, set);
+  }
+  for (const s of slots) set.add(s);
+}
+
+function scheduleStreamPatch(messageId: string, ...slots: StreamSlot[]) {
+  if (slots.length > 0) {
+    markStreamSlotsDirty(messageId, ...slots);
+  } else {
+    markStreamSlotsDirty(messageId, 'thinking', 'activity', 'images', 'content');
+  }
   if (streamRenderScheduled) return;
   streamRenderScheduled = true;
   requestAnimationFrame(() => {
     streamRenderScheduled = false;
     if (!appState) return;
-    const msg = appState.activeSession.messages.find((m) => m.id === messageId);
-    if (!msg) return;
 
-    const msgEl = document.querySelector(`[data-msg-id="${messageId}"]`);
-    if (!msgEl) {
-      render();
-      forceScrollFeedToBottom();
-      return;
-    }
+    const pendingBatch = Array.from(dirtyStreamSlots.entries());
+    dirtyStreamSlots.clear();
 
-    const thinkContainer = msgEl.querySelector('.thinking-slot');
-    if (thinkContainer && msg.thinking) {
-      const wasOpen = openThinkingIds.has(messageId) || !msg.content;
-      thinkContainer.innerHTML = renderThinkingHtml(msg, wasOpen, true);
-      const bodyEl = thinkContainer.querySelector('.thinking-body');
-      if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
-    }
+    for (const [msgId, dirty] of pendingBatch) {
+      const msg = appState.activeSession.messages.find((m) => m.id === msgId);
+      if (!msg) continue;
 
-    const activityContainer = msgEl.querySelector('.activity-slot');
-    if (activityContainer) {
-      const savedToolScrolls = new Map<string, number>();
-      activityContainer.querySelectorAll<HTMLElement>('details[data-tool-id]').forEach((el) => {
-        const id = el.getAttribute('data-tool-id');
-        const body = el.querySelector<HTMLElement>('.tool-body');
-        if (id && body) savedToolScrolls.set(id, body.scrollTop);
-      });
-      activityContainer.innerHTML = renderActivityTimelineHtml(msg);
-      activityContainer.querySelectorAll<HTMLElement>('details[data-tool-id]').forEach((el) => {
-        const id = el.getAttribute('data-tool-id');
-        const body = el.querySelector<HTMLElement>('.tool-body');
-        if (id && body && savedToolScrolls.has(id)) {
-          body.scrollTop = savedToolScrolls.get(id)!;
+      const msgEl = document.querySelector(
+        `[data-msg-id="${cssAttrEscape(msgId)}"]`
+      );
+      if (!msgEl) {
+        render();
+        forceScrollFeedToBottom();
+        return;
+      }
+
+      if (dirty.has('thinking')) {
+        const thinkContainer = msgEl.querySelector('.thinking-slot');
+        if (thinkContainer) {
+          if (msg.thinking) {
+            const wasOpen = openThinkingIds.has(msgId) || !msg.content;
+            thinkContainer.innerHTML = renderThinkingHtml(msg, wasOpen, true);
+            const bodyEl = thinkContainer.querySelector('.thinking-body');
+            if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
+          } else {
+            thinkContainer.innerHTML = '';
+          }
         }
-      });
-    }
+      }
 
-    const toolsContainer = msgEl.querySelector('.tools-slot');
-    if (toolsContainer) {
-      const savedToolScrolls = new Map<string, number>();
-      toolsContainer.querySelectorAll<HTMLElement>('details[data-tool-id]').forEach((el) => {
-        const id = el.getAttribute('data-tool-id');
-        const body = el.querySelector<HTMLElement>('.tool-body');
-        if (id && body) savedToolScrolls.set(id, body.scrollTop);
-      });
-      toolsContainer.innerHTML = renderUnlinkedToolsHtml(msg);
-      toolsContainer.querySelectorAll<HTMLElement>('details[data-tool-id]').forEach((el) => {
-        const id = el.getAttribute('data-tool-id');
-        const body = el.querySelector<HTMLElement>('.tool-body');
-        if (id && body && savedToolScrolls.has(id)) {
-          body.scrollTop = savedToolScrolls.get(id)!;
+      if (dirty.has('activity')) {
+        const activityContainer = msgEl.querySelector('.activity-slot');
+        if (activityContainer) {
+          const savedToolScrolls = new Map<string, number>();
+          activityContainer
+            .querySelectorAll<HTMLElement>('details[data-tool-id]')
+            .forEach((el) => {
+              const id = el.getAttribute('data-tool-id');
+              const body = el.querySelector<HTMLElement>('.tool-body');
+              if (id && body) savedToolScrolls.set(id, body.scrollTop);
+            });
+          activityContainer.innerHTML = renderActivityTimelineHtml(msg);
+          activityContainer
+            .querySelectorAll<HTMLElement>('details[data-tool-id]')
+            .forEach((el) => {
+              const id = el.getAttribute('data-tool-id');
+              const body = el.querySelector<HTMLElement>('.tool-body');
+              if (id && body && savedToolScrolls.has(id)) {
+                body.scrollTop = savedToolScrolls.get(id)!;
+              }
+            });
         }
-      });
-    }
 
-    const imgContainer = msgEl.querySelector('.images-slot');
-    if (imgContainer) {
-      imgContainer.innerHTML = renderImagesHtml(msg.images);
-    }
+        const toolsContainer = msgEl.querySelector('.tools-slot');
+        if (toolsContainer) {
+          const savedToolScrolls = new Map<string, number>();
+          toolsContainer
+            .querySelectorAll<HTMLElement>('details[data-tool-id]')
+            .forEach((el) => {
+              const id = el.getAttribute('data-tool-id');
+              const body = el.querySelector<HTMLElement>('.tool-body');
+              if (id && body) savedToolScrolls.set(id, body.scrollTop);
+            });
+          toolsContainer.innerHTML = renderUnlinkedToolsHtml(msg);
+          toolsContainer
+            .querySelectorAll<HTMLElement>('details[data-tool-id]')
+            .forEach((el) => {
+              const id = el.getAttribute('data-tool-id');
+              const body = el.querySelector<HTMLElement>('.tool-body');
+              if (id && body && savedToolScrolls.has(id)) {
+                body.scrollTop = savedToolScrolls.get(id)!;
+              }
+            });
+        }
+      }
 
-    const contentEl = msgEl.querySelector('.msg-content');
-    if (contentEl) {
-      contentEl.innerHTML = renderMarkdown(msg.content, msg.id);
+      if (dirty.has('images')) {
+        const imgContainer = msgEl.querySelector('.images-slot');
+        if (imgContainer) {
+          imgContainer.innerHTML = renderImagesHtml(msg.images);
+        }
+      }
+
+      if (dirty.has('content')) {
+        const contentEl = msgEl.querySelector('.msg-content');
+        if (contentEl) {
+          contentEl.innerHTML = renderMarkdown(msg.content, msg.id);
+        }
+      }
     }
 
     scrollFeedToBottom();
@@ -294,7 +255,7 @@ function renderThinkingHtml(
       ? 'Thinking...'
       : `Thinking${sec ? ` · ${sec}` : ''}`;
   return `
-    <details class="thinking-box" data-think-id="${msg.id}" ${isOpen ? 'open' : ''}>
+    <details class="thinking-box" data-think-id="${escapeHtml(msg.id)}" ${isOpen ? 'open' : ''}>
       <summary>
         ${isStreaming && !msg.content ? '<span class="status-dot connecting"></span>' : ''}
         <span>${label}</span>
@@ -434,17 +395,31 @@ function renderUnlinkedToolsHtml(msg: ChatMessage): string {
   return `<div class="tools-list">${unlinked.map(renderSingleToolCard).join('')}</div>`;
 }
 
+function findPreviousSessionImageId(targetImgId: string): string | null {
+  const all = getAllSessionImages(appState);
+  const idx = all.findIndex((img) => img.id === targetImgId);
+  return idx > 0 ? all[idx - 1].id : null;
+}
+
 function renderImagesHtml(images?: ImageAttachment[]): string {
   if (!images || images.length === 0) return '';
   return `<div class="image-gallery">${images
-    .map(
-      (img) => `
+    .map((img) => {
+      const safeSrc = sanitizeImageSrc(img.dataUrl);
+      if (!safeSrc) return '';
+      const prevId = findPreviousSessionImageId(img.id);
+      return `
       <div class="image-card" data-lightbox-id="${escapeHtml(img.id)}">
-        <img src="${img.dataUrl}" alt="${escapeHtml(img.name)}" />
+        ${
+          prevId
+            ? `<button type="button" class="image-compare-pill" data-compare-prev="${escapeHtml(prevId)}" data-compare-curr="${escapeHtml(img.id)}" title="Porównaj ten render z poprzednim (suwak Przed / Po)">↔ Przed / Po</button>`
+            : ''
+        }
+        <img src="${safeSrc}" alt="${escapeHtml(img.name)}" />
         <div class="image-caption">${escapeHtml(img.name)}</div>
       </div>
-    `
-    )
+    `;
+    })
     .join('')}</div>`;
 }
 
@@ -478,8 +453,39 @@ function renderLiveStatusHtml(status?: LiveStatus | null): string {
   `;
 }
 
+function renderSttControlHtml(stt?: SttStatus): string {
+  const st = stt?.state || 'idle';
+  if (st === 'recording') {
+    const started = stt?.startedAt || Date.now();
+    return `
+      <div class="stt-pill recording">
+        <button class="stt-stop-btn" data-action="toggle-voice" title="Kliknij, aby zakończyć nagrywanie i transkrybować (Ctrl+Shift+M)">
+          <span class="stt-rec-dot"></span>
+          <span class="stt-timer" data-stt-started="${started}">${formatSttTimer(started)}</span>
+          <span>Stop</span>
+        </button>
+        <button class="stt-cancel-btn" data-action="cancel-voice" title="Anuluj nagrywanie">${IC.x}</button>
+      </div>
+    `;
+  }
+  if (st === 'transcribing') {
+    const started = stt?.startedAt || Date.now();
+    return `
+      <div class="stt-pill transcribing" title="${escapeHtml(stt?.message || 'Transkrypcja na CPU (0 MB VRAM)...')}">
+        <span class="live-pulse"></span>
+        <span class="stt-label">Transkrybuję...</span>
+        <span class="stt-timer" data-stt-started="${started}">${formatSttTimer(started)}</span>
+        <button class="stt-cancel-btn" data-action="cancel-voice" title="Anuluj i zamknij proces">${IC.x}</button>
+      </div>
+    `;
+  }
+  return `<button class="btn mic-btn" data-action="toggle-voice" title="Mowa na tekst (Ctrl+Shift+M) — lokalny faster-whisper (CPU, 0 MB VRAM)">${IC.mic}</button>`;
+}
+
 function syncLiveTimerLoop() {
-  if (appState?.isGenerating && appState.liveStatus) {
+  const needsLive = Boolean(appState?.isGenerating && appState.liveStatus);
+  const needsStt = Boolean(appState?.sttStatus && appState.sttStatus.state !== 'idle');
+  if (needsLive || needsStt) {
     if (!liveTimerInterval) {
       liveTimerInterval = window.setInterval(() => {
         document
@@ -490,6 +496,14 @@ function syncLiveTimerLoop() {
               el.textContent = `${Math.max(0, (Date.now() - st) / 1000).toFixed(1)}s`;
             }
           });
+        document
+          .querySelectorAll<HTMLElement>('.stt-timer[data-stt-started]')
+          .forEach((el) => {
+            const st = Number(el.getAttribute('data-stt-started'));
+            if (st) {
+              el.textContent = formatSttTimer(st);
+            }
+          });
       }, 200);
     }
   } else if (liveTimerInterval) {
@@ -498,21 +512,95 @@ function syncLiveTimerLoop() {
   }
 }
 
-function renderMessage(msg: ChatMessage, isLast: boolean): string {
+function renderCompactionCard(msg: ChatMessage, isArchived = false): string {
+  const meta = msg.compactionMeta;
+  const isEditing = !isArchived && editingCompactionId === msg.id;
+  const savedPct =
+    meta && meta.beforeTokens > 0
+      ? Math.max(0, Math.round((1 - meta.afterTokens / meta.beforeTokens) * 100))
+      : null;
+  const filesTitle =
+    meta?.touchedFiles && meta.touchedFiles.length > 0
+      ? meta.touchedFiles.join('\n')
+      : '';
+  const safeId = escapeHtml(msg.id);
+
+  return `
+    <div class="compact-card" data-msg-id="${safeId}">
+      <div class="compact-card-head">
+        <div class="compact-card-meta">
+          <span class="compact-badge">${IC.minimize} Pamięć sesji</span>
+          ${
+            meta
+              ? `<span>${formatCompactTokens(meta.beforeTokens)} → ${formatCompactTokens(meta.afterTokens)} tok${savedPct !== null ? ` (-${savedPct}%)` : ''}</span>`
+              : ''
+          }
+          ${
+            meta && meta.keptRecentMessagesCount > 0
+              ? `<span class="compact-pill">Zachowano ${meta.keptRecentMessagesCount} ost. wiad.</span>`
+              : ''
+          }
+          ${
+            meta && meta.touchedFiles.length > 0
+              ? `<span class="compact-pill" title="${escapeHtml(filesTitle)}">${meta.touchedFiles.length} plików</span>`
+              : ''
+          }
+        </div>
+        ${
+          !isArchived && !isEditing && !appState?.isGenerating
+            ? `<button class="btn ghost" data-action="start-edit-compact" data-id="${safeId}" title="Podejrzyj lub edytuj pamięć przekazywaną modelowi">${IC.edit} Edytuj pamięć</button>`
+            : ''
+        }
+      </div>
+      ${
+        meta?.focusInstruction
+          ? `<div class="compact-focus-line">Priorytet kompresji: ${escapeHtml(meta.focusInstruction)}</div>`
+          : ''
+      }
+      ${
+        isEditing
+          ? `<div style="display:flex;flex-direction:column;gap:8px;">
+               <textarea id="compact-edit-ta" class="compact-edit-ta">${escapeHtml(editingCompactionDraft)}</textarea>
+               <div style="display:flex;justify-content:flex-end;gap:6px;">
+                 <button class="btn" data-action="cancel-edit-compact">Anuluj</button>
+                 <button class="btn primary" data-action="save-edit-compact" data-id="${safeId}">Zapisz pamięć</button>
+               </div>
+             </div>`
+          : `<details class="compact-details" data-compact-id="${safeId}" ${openCompactIds.has(msg.id) ? 'open' : ''}>
+               <summary>Podgląd skompresowanego handoveru (kliknij, aby rozwinąć)</summary>
+               <div class="compact-details-body">
+                 <div class="msg-content">${renderMarkdown(msg.content, msg.id)}</div>
+                 ${renderStatsHtml(msg)}
+               </div>
+             </details>`
+      }
+    </div>
+  `;
+}
+
+function renderMessage(
+  msg: ChatMessage,
+  isLast: boolean,
+  isArchived = false
+): string {
+  if (msg.isCompactionSummary) {
+    return renderCompactionCard(msg, isArchived);
+  }
   const isStreamingThis = Boolean(
-    appState?.isGenerating && isLast && msg.role === 'assistant'
+    !isArchived && appState?.isGenerating && isLast && msg.role === 'assistant'
   );
+  const safeId = escapeHtml(msg.id);
 
   if (msg.role === 'user') {
-    const isEditing = editingMessageId === msg.id;
+    const isEditing = !isArchived && editingMessageId === msg.id;
     return `
-      <div class="msg user" data-msg-id="${msg.id}">
+      <div class="msg user" data-msg-id="${safeId}">
         <div class="msg-header">
           <span class="msg-role">Ty</span>
           <div class="msg-actions">
             ${
-              !isEditing
-                ? `<button class="btn ghost" data-action="start-edit" data-id="${msg.id}" title="Edytuj i wyślij ponownie">${IC.edit} Edytuj</button>`
+              !isArchived && !isEditing
+                ? `<button class="btn ghost" data-action="start-edit" data-id="${safeId}" title="Edytuj i wyślij ponownie">${IC.edit} Edytuj</button>`
                 : ''
             }
           </div>
@@ -531,7 +619,7 @@ function renderMessage(msg: ChatMessage, isLast: boolean): string {
                  <textarea id="inline-edit-ta">${escapeHtml(editingMessageDraft)}</textarea>
                  <div style="display:flex;gap:6px;justify-content:flex-end;">
                    <button class="btn" data-action="cancel-edit">Anuluj</button>
-                   <button class="btn primary" data-action="confirm-edit" data-id="${msg.id}">Wyślij ponownie</button>
+                   <button class="btn primary" data-action="confirm-edit" data-id="${safeId}">Wyślij ponownie</button>
                  </div>
                </div>`
             : `<div class="msg-content">${renderMarkdown(msg.content, msg.id)}</div>`
@@ -541,20 +629,23 @@ function renderMessage(msg: ChatMessage, isLast: boolean): string {
   }
 
   return `
-    <div class="msg assistant" data-msg-id="${msg.id}">
+    <div class="msg assistant" data-msg-id="${safeId}">
       <div class="msg-header">
         <span class="msg-role">${escapeHtml(msg.stats?.modelName || 'Blok-Chat')}</span>
         <div class="msg-actions">
           ${
-            msg.checkpoint && msg.checkpoint.length > 0 && !appState?.isGenerating
+            !isArchived &&
+            msg.checkpoint &&
+            msg.checkpoint.length > 0 &&
+            !appState?.isGenerating
               ? msg.checkpointReverted
                 ? `<span style="font-size:11px;color:var(--muted);padding:4px 6px;">Zmiany cofnięte</span>`
-                : `<button class="btn ghost" data-action="revert-checkpoint" data-id="${msg.id}" title="Przywróć pliki sprzed tej odpowiedzi (${msg.checkpoint.map((c) => c.relPath).join(', ')})">${IC.undo} Cofnij zmiany (${msg.checkpoint.length})</button>`
+                : `<button class="btn ghost" data-action="revert-checkpoint" data-id="${safeId}" title="Przywróć pliki sprzed tej odpowiedzi (${escapeHtml(msg.checkpoint.map((c) => c.relPath).join(', '))})">${IC.undo} Cofnij zmiany (${msg.checkpoint.length})</button>`
               : ''
           }
           ${
-            !appState?.isGenerating
-              ? `<button class="btn ghost" data-action="regenerate" data-id="${msg.id}" title="Wygeneruj ponownie">${IC.refresh} Regeneruj</button>`
+            !isArchived && !appState?.isGenerating
+              ? `<button class="btn ghost" data-action="regenerate" data-id="${safeId}" title="Wygeneruj ponownie">${IC.refresh} Regeneruj</button>`
               : ''
           }
         </div>
@@ -564,575 +655,153 @@ function renderMessage(msg: ChatMessage, isLast: boolean): string {
       <div class="tools-slot">${renderUnlinkedToolsHtml(msg)}</div>
       <div class="images-slot">${renderImagesHtml(msg.images)}</div>
       <div class="msg-content">${renderMarkdown(msg.content, msg.id)}</div>
+      ${
+        !isArchived && msg.reachedMaxSteps && !appState?.isGenerating
+          ? `<div class="max-steps-bar">
+               <span>Osiągnięto limit ${msg.reachedMaxSteps} kroków narzędzi — model zatrzymał się przed końcem zadania.</span>
+               <button class="btn primary" data-action="continue-max-steps" data-id="${safeId}">Kontynuuj zadanie</button>
+             </div>`
+          : ''
+      }
       ${msg.error ? `<div class="msg-error">${escapeHtml(msg.error)}</div>` : ''}
       ${renderStatsHtml(msg)}
     </div>
   `;
 }
 
-function sliderGradient(val: number, min: number, max: number): string {
-  const pct = Math.min(100, Math.max(0, ((val - min) / (max - min)) * 100));
-  return `background: linear-gradient(to right, #2dd4a7 0%, #2dd4a7 ${pct}%, #333842 ${pct}%, #333842 100%);`;
+interface ModalFormSnapshot {
+  modalKind: string;
+  valuesByKey: Map<string, string>;
+  checksByKey: Map<string, boolean>;
+  focusedKey: string | null;
+  selStart: number | null;
+  selEnd: number | null;
 }
 
-function renderModelsAndSettingsModal(): string {
-  if (!appState) return '';
-  const { providers, sampling } = appState;
-
-  return `
-    <div class="modal-backdrop" data-close-modal="true">
-      <div class="modal">
-        <div class="modal-header">
-          <span>Dostawcy, modele i parametry generowania</span>
-          <button class="btn ghost" data-close-modal="true">${IC.x}</button>
-        </div>
-        <div class="modal-body">
-          <!-- Providers Catalog -->
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-            <span class="section-label">Twórcy / Dostawcy modeli (live z API)</span>
-            <button class="btn" data-action="sync-all-providers">
-              <span class="${appState.isSyncingModels ? 'spin' : ''}" style="display:inline-flex">${IC.refresh}</span>
-              Odśwież najnowsze modele
-            </button>
-          </div>
-
-          ${providers
-            .map(
-              (p) => `
-            <div class="card-box">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-                <div style="display:flex;align-items:center;gap:10px;">
-                  <label class="switch">
-                    <input type="checkbox" data-provider-toggle="${p.id}" ${p.enabled ? 'checked' : ''} />
-                    <span class="switch-slider"></span>
-                  </label>
-                  <div>
-                    <div style="font-weight:600;font-size:13px;">${escapeHtml(p.name)}</div>
-                    <div style="font-size:11px;color:var(--muted);font-family:var(--mono)">
-                      ${p.models.length} modeli${p.lastSyncedAt ? ` · zsync. ${new Date(p.lastSyncedAt).toLocaleTimeString('pl-PL', { hour: '2-digit', minute: '2-digit' })}` : ''}
-                      ${p.hasApiKey ? ' · klucz zapisany' : p.id === 'local' ? ' · bez klucza' : ' · brak klucza'}
-                    </div>
-                  </div>
-                </div>
-                <button class="btn" data-sync-provider="${p.id}">
-                  ${IC.refresh} Pobierz modele
-                </button>
-              </div>
-              ${p.syncError ? `<div class="msg-error" style="padding:6px 9px;font-size:11.5px;">${escapeHtml(p.syncError)}</div>` : ''}
-              ${
-                p.enabled
-                  ? `
-                <div class="field-grid">
-                  <div class="field">
-                    <label>Base URL</label>
-                    <input data-prov-url="${p.id}" value="${escapeHtml(p.baseUrl)}" />
-                  </div>
-                  <div class="field">
-                    <label>Klucz API ${p.hasApiKey ? '(zapisany — zostaw puste aby zachować)' : p.id === 'local' ? '(opcjonalny)' : ''}</label>
-                    <input data-prov-key="${p.id}" type="password" placeholder="${p.hasApiKey ? '••••••••••••' : 'Wklej klucz API'}" />
-                  </div>
-                </div>
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                  <div style="display:flex;gap:6px;flex:1;min-width:220px;">
-                    <input data-prov-custom-model="${p.id}" placeholder="Opcjonalnie: dodaj własny ID modelu..." style="flex:1;background:var(--surface);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:5px 8px;font-size:12px;" />
-                    <button class="btn" data-add-custom-model="${p.id}">Dodaj ID</button>
-                  </div>
-                  <button class="btn primary" data-save-provider="${p.id}">Zapisz i zaciągnij</button>
-                </div>
-              `
-                  : ''
-              }
-            </div>
-          `
-            )
-            .join('')}
-
-          <!-- Sampling Sliders (Local Models Only) -->
-          <span class="section-label" style="margin-top:4px;">Parametry generowania — tylko modele lokalne</span>
-          <div class="card-box">
-            <div style="font-size:11.5px;color:var(--muted);">
-              Te suwaki działają wyłącznie dla lokalnego serwera (Qwen / llama.cpp / LM Studio). Płatne API (Anthropic, Google, OpenRouter, OpenAI) działają samoistnie na własnych domyślnych ustawieniach API.
-            </div>
-            <div class="slider-row">
-              <div class="slider-head">
-                <span>Temperature</span>
-                <span class="slider-val" id="val-temp">${sampling.temperature.toFixed(2)}</span>
-              </div>
-              <input id="s-temp" type="range" class="mint-slider" min="0" max="2" step="0.05" value="${sampling.temperature}" style="${sliderGradient(sampling.temperature, 0, 2)}" />
-              <span class="slider-hint">0 = najbardziej przewidywalne i powtarzalne odpowiedzi</span>
-            </div>
-
-            <div class="slider-row">
-              <div class="slider-head">
-                <span>Top-p</span>
-                <span class="slider-val" id="val-topp">${sampling.topP.toFixed(2)}</span>
-              </div>
-              <input id="s-topp" type="range" class="mint-slider" min="0" max="1" step="0.01" value="${sampling.topP}" style="${sliderGradient(sampling.topP, 0, 1)}" />
-            </div>
-
-            <div class="slider-row">
-              <div class="slider-head">
-                <span>Top-k</span>
-                <span class="slider-val" id="val-topk">${sampling.topK}</span>
-              </div>
-              <input id="s-topk" type="range" class="mint-slider" min="0" max="100" step="1" value="${sampling.topK}" style="${sliderGradient(sampling.topK, 0, 100)}" />
-              <span class="slider-hint">0 = wyłączone (dla lokalnych modeli Qwen/llama.cpp typowo 20)</span>
-            </div>
-
-            <div class="field-grid" style="margin-top:4px;">
-              <div class="field full">
-                <label>Max output tokens (puste = MAX, dopóki nie skończy zadania)</label>
-                <input id="s-maxout" type="number" min="0" placeholder="Bez limitu (MAX)" value="${sampling.maxOutputTokens ?? ''}" />
-              </div>
-            </div>
-
-            <div style="display:flex;align-items:center;justify-content:flex-end;gap:10px;padding-top:4px;">
-              <button class="btn primary" data-action="save-sampling">Zapisz parametry</button>
-            </div>
-          </div>
-        </div>
-        <div class="modal-footer">
-          <button class="btn" data-close-modal="true">Zamknij</button>
-        </div>
-      </div>
-    </div>
-  `;
+function getModalFieldKey(el: HTMLElement): string | null {
+  if (el.id) return `id:${el.id}`;
+  for (const attr of [
+    'data-prov-url',
+    'data-prov-key',
+    'data-prov-custom-model',
+  ]) {
+    const val = el.getAttribute(attr);
+    if (val) return `${attr}:${val}`;
+  }
+  return null;
 }
 
-function renderUsageModal(): string {
-  if (!appState) return '';
-  const { usage } = appState;
-  const rl = usage.claude.apiRateLimit;
+function captureOpenModalDrafts(): ModalFormSnapshot | null {
+  if (!activeModal) return null;
+  const modalEl = document.querySelector('.modal');
+  if (!modalEl) return null;
 
-  return `
-    <div class="modal-backdrop" data-close-modal="true">
-      <div class="modal">
-        <div class="modal-header">
-          <span>Zużycie 5h / 7 dni (Claude, Gemini i poszczególne modele)</span>
-          <button class="btn ghost" data-close-modal="true">${IC.x}</button>
-        </div>
-        <div class="modal-body">
-          <!-- Claude Summary -->
-          <div class="card-box">
-            <div style="display:flex;justify-content:space-between;align-items:center;">
-              <span style="display:inline-flex;align-items:center;gap:7px;font-weight:600;">
-                <span class="vendor-dot claude"></span> Claude (Anthropic)
-              </span>
-              <span style="font-size:11.5px;font-family:var(--mono);color:var(--muted)">
-                5h: ${formatCompactTokens(usage.claude.window5h.totalTokens)} tok (${usage.claude.window5h.requests} zap., reset ${formatResetCountdown(usage.claude.window5h.nextResetAt)}) · 7d: ${formatCompactTokens(usage.claude.window7d.totalTokens)} tok ($${usage.claude.window7d.costUsd.toFixed(4)})
-              </span>
-            </div>
-            ${
-              rl
-                ? `<div style="font-size:11.5px;font-family:var(--mono);color:var(--accent-bright);background:var(--accent-dim);padding:6px 9px;border-radius:6px;">
-                     Anthropic API Rate-Limit: ${rl.tokensRemaining !== undefined ? `${formatNum(rl.tokensRemaining)} / ${formatNum(rl.tokensLimit || 0)} tok/min` : ''}${rl.requestsRemaining !== undefined ? ` · ${rl.requestsRemaining}/${rl.requestsLimit} req/min` : ''}
-                   </div>`
-                : ''
-            }
-            ${
-              usage.claude.perModel.length > 0
-                ? `<div style="display:flex;flex-direction:column;gap:5px;">
-                    ${usage.claude.perModel
-                      .map(
-                        (m) => `
-                      <div class="usage-model-row">
-                        <div><strong>${escapeHtml(m.modelName)}</strong></div>
-                        <div style="font-family:var(--mono)">5h: ${formatCompactTokens(m.window5h.totalTokens)} tok (${m.window5h.requests})</div>
-                        <div style="font-family:var(--mono)">7d: ${formatCompactTokens(m.window7d.totalTokens)} tok ($${m.window7d.costUsd.toFixed(4)})</div>
-                      </div>
-                    `
-                      )
-                      .join('')}
-                  </div>`
-                : ''
-            }
-          </div>
+  const valuesByKey = new Map<string, string>();
+  const checksByKey = new Map<string, boolean>();
+  let focusedKey: string | null = null;
+  let selStart: number | null = null;
+  let selEnd: number | null = null;
+  const activeEl = document.activeElement as HTMLElement | null;
 
-          <!-- Gemini Summary + Per Model -->
-          <div class="card-box">
-            <div style="display:flex;justify-content:space-between;align-items:center;">
-              <span style="display:inline-flex;align-items:center;gap:7px;font-weight:600;">
-                <span class="vendor-dot gemini"></span> Gemini (Google) — per model
-              </span>
-              <span style="font-size:11.5px;font-family:var(--mono);color:var(--muted)">
-                5h: ${formatCompactTokens(usage.gemini.window5h.totalTokens)} tok (reset ${formatResetCountdown(usage.gemini.window5h.nextResetAt)}) · 7d: ${formatCompactTokens(usage.gemini.window7d.totalTokens)} tok ($${usage.gemini.window7d.costUsd.toFixed(4)})
-              </span>
-            </div>
-            <div style="display:flex;flex-direction:column;gap:5px;">
-              ${usage.gemini.perModel
-                .map(
-                  (m) => `
-                <div class="usage-model-row">
-                  <div>
-                    <strong>${escapeHtml(m.modelName)}</strong>
-                    <div style="font-size:10.5px;color:var(--muted);font-family:var(--mono)">${escapeHtml(m.modelId)}</div>
-                  </div>
-                  <div style="font-family:var(--mono)">5h: ${formatCompactTokens(m.window5h.totalTokens)} tok (${m.window5h.requests} zap.)</div>
-                  <div style="font-family:var(--mono)">7d: ${formatCompactTokens(m.window7d.totalTokens)} tok ($${m.window7d.costUsd.toFixed(4)})</div>
-                </div>
-              `
-                )
-                .join('')}
-            </div>
-          </div>
-
-          <!-- All Models -->
-          <div class="card-box">
-            <span class="section-label">Wszystkie używane modele (w tym lokalny Qwen)</span>
-            <div style="display:flex;flex-direction:column;gap:5px;">
-              ${usage.allModels
-                .map(
-                  (m) => `
-                <div class="usage-model-row">
-                  <div>
-                    <strong>${escapeHtml(m.modelName)}</strong>
-                    <div style="font-size:10.5px;color:var(--muted);font-family:var(--mono)">${escapeHtml(m.providerId)}</div>
-                  </div>
-                  <div style="font-family:var(--mono)">5h: ${formatCompactTokens(m.window5h.totalTokens)} tok (${m.window5h.requests})</div>
-                  <div style="font-family:var(--mono)">7d: ${formatCompactTokens(m.window7d.totalTokens)} tok (${m.window7d.requests})</div>
-                </div>
-              `
-                )
-                .join('')}
-            </div>
-          </div>
-        </div>
-        <div class="modal-footer" style="justify-content:space-between;">
-          <div style="display:flex;gap:6px;">
-            <button class="btn" data-reset-usage="5h">Wyczyść 5h</button>
-            <button class="btn danger" data-reset-usage="all">Wyczyść wszystko</button>
-          </div>
-          <button class="btn primary" data-close-modal="true">Zamknij</button>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-function renderMcpModal(): string {
-  if (!appState) return '';
-  const serversHtml = appState.mcpConfigs
-    .map((cfg) => {
-      const st = appState!.mcpStates.find((s) => s.id === cfg.id) || {
-        id: cfg.id,
-        status: 'disconnected',
-        tools: [],
-      };
-      const enabledCount =
-        cfg.enabledTools === null || cfg.enabledTools === undefined
-          ? st.tools.length
-          : st.tools.filter((t) => cfg.enabledTools!.includes(t.name)).length;
-      const tokensSum = st.tools
-        .filter(
-          (t) =>
-            cfg.enabledTools === null ||
-            cfg.enabledTools === undefined ||
-            cfg.enabledTools.includes(t.name)
-        )
-        .reduce((a, b) => a + b.estimatedTokens, 0);
-
-      return `
-        <div class="card-box">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-            <div style="display:flex;align-items:center;gap:8px;">
-              <span class="status-dot ${st.status}"></span>
-              <strong>${escapeHtml(cfg.id)}</strong>
-              <span style="font-size:11px;color:var(--muted);font-family:var(--mono)">${escapeHtml(cfg.command)} ${escapeHtml(cfg.args.join(' '))}</span>
-            </div>
-            <div style="display:flex;align-items:center;gap:8px;">
-              <label class="switch">
-                <input type="checkbox" data-mcp-toggle="${escapeHtml(cfg.id)}" ${cfg.enabled ? 'checked' : ''} />
-                <span class="switch-slider"></span>
-              </label>
-              <button class="btn" data-mcp-restart="${escapeHtml(cfg.id)}">${IC.refresh} Połącz</button>
-              <button class="btn danger" data-mcp-delete="${escapeHtml(cfg.id)}">${IC.trash}</button>
-            </div>
-          </div>
-          ${st.error ? `<div class="msg-error">${escapeHtml(st.error)}</div>` : ''}
-          ${
-            st.tools.length > 0
-              ? `
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px;">
-              <span style="font-family:var(--mono);color:var(--muted)">Narzędzia: <strong style="color:var(--fg)">${enabledCount}/${st.tools.length}</strong> (~${formatCompactTokens(tokensSum)} tok)</span>
-              <div style="display:flex;gap:5px;">
-                <button class="code-btn" data-mcp-tools-all="${escapeHtml(cfg.id)}">Wszystkie</button>
-                ${
-                  cfg.id === 'blender'
-                    ? `<button class="code-btn" data-mcp-tools-essential="${escapeHtml(cfg.id)}">Podstawowe (8)</button>`
-                    : ''
-                }
-                <button class="code-btn" data-mcp-tools-none="${escapeHtml(cfg.id)}">Żadne</button>
-              </div>
-            </div>
-            <div class="tool-checklist">
-              ${st.tools
-                .map((t) => {
-                  const checked =
-                    cfg.enabledTools === null ||
-                    cfg.enabledTools === undefined ||
-                    cfg.enabledTools.includes(t.name);
-                  return `
-                  <label class="tool-check-item" title="${escapeHtml(t.description)}">
-                    <input type="checkbox" data-mcp-tool-server="${escapeHtml(cfg.id)}" data-mcp-tool-name="${escapeHtml(t.name)}" ${checked ? 'checked' : ''} />
-                    <span>
-                      <code>${escapeHtml(t.name)}</code>
-                      <small style="display:block;color:var(--muted)">~${t.estimatedTokens} tok</small>
-                    </span>
-                  </label>
-                `;
-                })
-                .join('')}
-            </div>
-          `
-              : `<div style="font-size:12px;color:var(--muted)">${
-                  st.status === 'connecting'
-                    ? 'Łączenie z serwerem MCP...'
-                    : 'Włącz serwer i kliknij Połącz, aby załadować listę narzędzi.'
-                }</div>`
+  modalEl
+    .querySelectorAll<
+      HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement
+    >('input, textarea, select')
+    .forEach((field) => {
+      const key = getModalFieldKey(field);
+      if (!key) return;
+      if (field instanceof HTMLInputElement && field.type === 'checkbox') {
+        checksByKey.set(key, field.checked);
+      } else {
+        valuesByKey.set(key, field.value);
+      }
+      if (activeEl === field) {
+        focusedKey = key;
+        if (
+          (field instanceof HTMLInputElement ||
+            field instanceof HTMLTextAreaElement) &&
+          field.type !== 'range' &&
+          field.type !== 'checkbox' &&
+          field.type !== 'number'
+        ) {
+          try {
+            selStart = field.selectionStart;
+            selEnd = field.selectionEnd;
+          } catch {
+            // ignore unsupported input types
           }
-        </div>
-      `;
-    })
-    .join('');
-
-  return `
-    <div class="modal-backdrop" data-close-modal="true">
-      <div class="modal">
-        <div class="modal-header">
-          <span>Serwery MCP i wybór narzędzi</span>
-          <button class="btn ghost" data-close-modal="true">${IC.x}</button>
-        </div>
-        <div class="modal-body">
-          <div style="display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;">
-            <span style="font-size:12px;color:var(--muted)">
-              Włączaj tylko potrzebne serwery i narzędzia, aby oszczędzać kontekst i czas odpowiedzi.
-            </span>
-            <button class="btn" data-action="import-cline-mcp">Importuj z Cline</button>
-          </div>
-          ${serversHtml || '<div style="color:var(--muted);font-size:12.5px;">Brak skonfigurowanych serwerów MCP.</div>'}
-          <div class="card-box">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-              <span class="section-label">Dodaj serwer MCP (stdio)</span>
-              <div style="display:flex;gap:5px;">
-                <button class="code-btn" data-mcp-template="blender">Szablon: Blender Lab</button>
-                <button class="code-btn" data-mcp-template="roblox">Szablon: Roblox Studio</button>
-              </div>
-            </div>
-            <div class="field-grid">
-              <div class="field">
-                <label>ID serwera</label>
-                <input id="mcp-new-id" placeholder="np. roblox" />
-              </div>
-              <div class="field">
-                <label>Komenda</label>
-                <input id="mcp-new-cmd" placeholder="uv / npx / node" />
-              </div>
-              <div class="field full">
-                <label>Argumenty (po jednym w linii)</label>
-                <textarea id="mcp-new-args" rows="3" placeholder="-y&#10;robloxstudio-mcp"></textarea>
-              </div>
-            </div>
-            <div style="display:flex;justify-content:flex-end;">
-              <button class="btn primary" data-action="add-mcp-server">Zapisz serwer</button>
-            </div>
-          </div>
-        </div>
-        <div class="modal-footer">
-          <button class="btn primary" data-close-modal="true">Gotowe</button>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-function renderPromptModal(): string {
-  if (!appState) return '';
-  const promptText =
-    appState.activeSession.customSystemPrompt !== undefined
-      ? appState.activeSession.customSystemPrompt
-      : appState.defaultSystemPrompt;
-  const estTok = Math.ceil(promptText.length / 3.6);
-
-  return `
-    <div class="modal-backdrop" data-close-modal="true">
-      <div class="modal">
-        <div class="modal-header">
-          <span>System Prompt</span>
-          <button class="btn ghost" data-close-modal="true">${IC.x}</button>
-        </div>
-        <div class="modal-body">
-          <div class="field">
-            <label>Treść instrukcji systemowej (~${estTok} tokenów)</label>
-            <textarea id="sys-prompt-ta" rows="10">${escapeHtml(promptText)}</textarea>
-          </div>
-          <label style="display:inline-flex;align-items:center;gap:8px;font-size:12px;color:var(--fg-soft);cursor:pointer;">
-            <input type="checkbox" id="toggle-auto-rules" ${appState.autoLoadProjectRules ? 'checked' : ''} />
-            Automatycznie dołączaj zasady projektu z <code>.blokrules</code> / <code>BLOK.md</code> / <code>CLAUDE.md</code>
-            ${appState.projectRulesFile ? `<span style="color:var(--accent-bright)">(wykryto: ${escapeHtml(appState.projectRulesFile)})</span>` : ''}
-          </label>
-        </div>
-        <div class="modal-footer" style="justify-content:space-between;">
-          <button class="btn" data-action="save-prompt-default">Zapisz jako domyślny</button>
-          <div style="display:flex;gap:8px;">
-            <button class="btn" data-close-modal="true">Anuluj</button>
-            <button class="btn primary" data-action="save-prompt-chat">Zastosuj w tym czacie</button>
-          </div>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-function renderObsidianModal(): string {
-  if (!appState) return '';
-  const defaultTitle = appState.activeSession.title || 'Notatka z Blok-Chat';
-  return `
-    <div class="modal-backdrop" data-close-modal="true">
-      <div class="modal" style="max-width:580px;">
-        <div class="modal-header">
-          <span>Zapisz do Obsidiana</span>
-          <button class="btn ghost" data-close-modal="true">${IC.x}</button>
-        </div>
-        <div class="modal-body">
-          <div class="field">
-            <label>Folder docelowy w vaultcie Obsidiana</label>
-            <input id="obs-dir" value="${escapeHtml(appState.obsidianExportDir)}" placeholder="C:\Users\TwojaNazwa\ObsidianVault\Projekty" />
-          </div>
-          <div class="field">
-            <label>Nazwa notatki (bez .md)</label>
-            <input id="obs-title" value="${escapeHtml(defaultTitle)}" />
-          </div>
-          <div class="field">
-            <label>Tagi (oddzielone przecinkiem, małe litery bez polskich znaków)</label>
-            <input id="obs-tags" value="projekt, notatka, ai" />
-          </div>
-        </div>
-        <div class="modal-footer" style="justify-content:space-between;flex-wrap:wrap;">
-          <button class="btn" data-action="obsidian-save-full">Zapisz pełną rozmowę</button>
-          <div style="display:flex;gap:8px;">
-            <button class="btn" data-close-modal="true">Anuluj</button>
-            <button class="btn primary" data-action="obsidian-save-summary">Streść AI i zapisz</button>
-          </div>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-function getAllSessionImages(): ImageAttachment[] {
-  if (!appState) return [];
-  const all: ImageAttachment[] = [];
-  const seen = new Set<string>();
-  for (const m of appState.activeSession.messages) {
-    for (const img of m.images || []) {
-      if (!seen.has(img.id)) {
-        seen.add(img.id);
-        all.push(img);
-      }
-    }
-    for (const tc of m.toolCalls || []) {
-      for (const img of tc.images || []) {
-        if (!seen.has(img.id)) {
-          seen.add(img.id);
-          all.push(img);
         }
       }
-    }
-  }
-  return all;
+    });
+
+  return {
+    modalKind: activeModal,
+    valuesByKey,
+    checksByKey,
+    focusedKey,
+    selStart,
+    selEnd,
+  };
 }
 
-function renderLightboxModal(): string {
-  if (!lightboxImage) return '';
-  const allImgs = getAllSessionImages();
-  const canCompare = allImgs.length >= 2;
-  const leftImg =
-    allImgs.find((i) => i.id === lightboxCompareLeftId) ||
-    allImgs[Math.max(0, allImgs.length - 2)] ||
-    lightboxImage;
-  const rightImg =
-    allImgs.find((i) => i.id === lightboxCompareRightId) ||
-    allImgs[allImgs.length - 1] ||
-    lightboxImage;
+function restoreOpenModalDrafts(snap: ModalFormSnapshot | null) {
+  if (!snap || activeModal !== snap.modalKind) return;
+  const modalEl = document.querySelector('.modal');
+  if (!modalEl) return;
 
-  return `
-    <div class="lightbox-backdrop" data-close-lightbox="true">
-      <div class="lightbox-toolbar" data-lightbox-keep="true">
-        ${
-          canCompare
-            ? `<button class="btn ${lightboxCompareMode ? 'primary' : ''}" data-action="toggle-lightbox-compare">Porównaj (Przed / Po)</button>`
-            : ''
+  modalEl
+    .querySelectorAll<
+      HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement
+    >('input, textarea, select')
+    .forEach((field) => {
+      const key = getModalFieldKey(field);
+      if (!key) return;
+      if (field instanceof HTMLInputElement && field.type === 'checkbox') {
+        if (snap.checksByKey.has(key)) {
+          field.checked = snap.checksByKey.get(key)!;
         }
-        ${
-          canCompare && lightboxCompareMode
-            ? `
-          <select id="cmp-left-sel" class="perm-select" title="Obraz Przed (lewa strona)">
-            ${allImgs.map((img, i) => `<option value="${escapeHtml(img.id)}" ${img.id === leftImg.id ? 'selected' : ''}>Przed #${i + 1}: ${escapeHtml(img.name)}</option>`).join('')}
-          </select>
-          <select id="cmp-right-sel" class="perm-select" title="Obraz Po (prawa strona)">
-            ${allImgs.map((img, i) => `<option value="${escapeHtml(img.id)}" ${img.id === rightImg.id ? 'selected' : ''}>Po #${i + 1}: ${escapeHtml(img.name)}</option>`).join('')}
-          </select>
-        `
-            : `<span style="font-size:12px;font-family:var(--mono);color:var(--fg-soft)">${escapeHtml(lightboxImage.name)}</span>`
+      } else if (snap.valuesByKey.has(key)) {
+        const savedVal = snap.valuesByKey.get(key)!;
+        if (field.value !== savedVal) {
+          field.value = savedVal;
+          if (field instanceof HTMLInputElement && field.type === 'range') {
+            field.dispatchEvent(new Event('input'));
+          }
         }
-        <button class="btn ghost" data-action="close-lightbox-btn">${IC.x}</button>
-      </div>
+      }
 
-      <div class="lightbox-stage" data-lightbox-keep="true">
-        ${
-          canCompare && lightboxCompareMode
-            ? `
-          <div class="compare-wrap">
-            <img src="${rightImg.dataUrl}" alt="${escapeHtml(rightImg.name)}" />
-            <div class="compare-overlay" id="compare-overlay" style="clip-path: inset(0 ${100 - lightboxSliderPct}% 0 0);">
-              <img src="${leftImg.dataUrl}" alt="${escapeHtml(leftImg.name)}" />
-            </div>
-            <div class="compare-divider" id="compare-divider" style="left:${lightboxSliderPct}%"></div>
-            <div class="compare-handle" id="compare-handle" style="left:${lightboxSliderPct}%">↔</div>
-            <span class="compare-tag left">Przed</span>
-            <span class="compare-tag right">Po</span>
-            <input id="compare-range" class="compare-range" type="range" min="0" max="100" value="${lightboxSliderPct}" />
-          </div>
-        `
-            : `<img class="lightbox-single-img" src="${lightboxImage.dataUrl}" alt="${escapeHtml(lightboxImage.name)}" data-action="close-lightbox-btn" />`
+      if (snap.focusedKey === key) {
+        field.focus();
+        if (
+          snap.selStart !== null &&
+          snap.selEnd !== null &&
+          (field instanceof HTMLInputElement ||
+            field instanceof HTMLTextAreaElement)
+        ) {
+          try {
+            field.setSelectionRange(snap.selStart, snap.selEnd);
+          } catch {
+            // ignore
+          }
         }
-      </div>
-
-      <div class="lightbox-caption">
-        ${
-          canCompare && lightboxCompareMode
-            ? `Przeciągnij suwak, aby porównać: ${escapeHtml(leftImg.name)} vs ${escapeHtml(rightImg.name)}`
-            : `${escapeHtml(lightboxImage.name)}${lightboxImage.sourcePath ? ` — ${escapeHtml(lightboxImage.sourcePath)}` : ''}`
-        }
-      </div>
-    </div>
-  `;
+      }
+    });
 }
 
-function renderGroupedModelOptions(
-  providers: StateSnapshot['providers'],
-  activeModelKey: string
-): string {
-  const enabledProviders = providers.filter(
-    (p) => p.enabled && p.models.length > 0
-  );
-  if (enabledProviders.length === 0) {
-    return `<option value="">Brak włączonych dostawców — kliknij Ustawienia</option>`;
+function patchEditorInfoChipsDom() {
+  const edInfo = appState?.activeEditorInfo;
+  const selBtn = document.getElementById('chip-attach-selection');
+  if (selBtn) {
+    selBtn.innerHTML = `${IC.scissors} Zaznaczenie${edInfo?.hasSelection ? ` (${escapeHtml(String(edInfo.selectionLines || ''))})` : ''}`;
   }
-  return enabledProviders
-    .map(
-      (p) => `
-      <optgroup label="${escapeHtml(p.vendorLabel)} (${p.models.length})">
-        ${p.models
-          .map(
-            (m: CatalogModel) =>
-              `<option value="${escapeHtml(m.key)}" ${m.key === activeModelKey ? 'selected' : ''}>${escapeHtml(m.name)}</option>`
-          )
-          .join('')}
-      </optgroup>
-    `
-    )
-    .join('');
+  const fileBtn = document.getElementById('chip-attach-file');
+  if (fileBtn) {
+    fileBtn.innerHTML = `${IC.fileText} ${edInfo?.fileName ? escapeHtml(edInfo.fileName) : 'Plik'}`;
+  }
+  const probBtn = document.getElementById('chip-attach-problems');
+  if (probBtn) {
+    probBtn.innerHTML = `${IC.alert} Błędy ${edInfo && edInfo.problemCount > 0 ? `<span class="chip-badge">${edInfo.problemCount}</span>` : ''}`;
+  }
 }
 
 function render() {
@@ -1141,10 +810,10 @@ function render() {
     return;
   }
 
-  // Preserve scroll & composer focus BEFORE replacing DOM
+  // Preserve scroll, composer focus & any in-progress modal form inputs BEFORE replacing DOM
+  const modalDraftSnap = captureOpenModalDrafts();
   const prevFeed = document.getElementById('chat-feed');
-  const isSameSession =
-    lastRenderedSessionId === appState.activeSession.id;
+  const isSameSession = lastRenderedSessionId === appState.activeSession.id;
   const prevScrollTop = prevFeed ? prevFeed.scrollTop : 0;
   const wasNearBottom = prevFeed
     ? prevFeed.scrollHeight - prevFeed.scrollTop - prevFeed.clientHeight < 140
@@ -1161,14 +830,22 @@ function render() {
   lastRenderedSessionId = appState.activeSession.id;
   codeBlockStore.clear();
 
-  const { activeSession, providers, availableModels, mcpConfigs, mcpStates, usage } =
-    appState;
+  const {
+    activeSession,
+    providers,
+    availableModels,
+    mcpConfigs,
+    mcpStates,
+    usage,
+  } = appState;
   const activeModel =
     availableModels.find((m) => m.key === activeSession.modelKey) ||
     availableModels[0];
   const ctxLimit = activeModel?.contextWindow || 131072;
 
-  const connectedMcpCount = mcpStates.filter((s) => s.status === 'connected').length;
+  const connectedMcpCount = mcpStates.filter(
+    (s) => s.status === 'connected'
+  ).length;
   const enabledMcpCount = mcpConfigs.filter((c) => c.enabled).length;
   const anyMcpConnecting = mcpStates.some((s) => s.status === 'connecting');
   const anyMcpError = mcpStates.some((s) => s.status === 'error');
@@ -1215,14 +892,14 @@ function render() {
           ${filteredSessions
             .map(
               (s) => `
-              <div class="session-item ${s.id === activeSession.id ? 'active' : ''}" data-select-session="${s.id}">
+              <div class="session-item ${s.id === activeSession.id ? 'active' : ''}" data-select-session="${escapeHtml(s.id)}">
                 <div class="session-meta">
                   <div class="session-title">${escapeHtml(s.title)}</div>
                   <div class="session-sub">${s.messageCount} wiad. · ${new Date(s.updatedAt).toLocaleDateString('pl-PL')}</div>
                 </div>
                 <div class="session-actions">
-                  <button class="btn ghost" data-rename-session="${s.id}" title="Zmień nazwę">${IC.edit}</button>
-                  <button class="btn ghost" data-delete-session="${s.id}" title="Usuń">${IC.trash}</button>
+                  <button class="btn ghost" data-rename-session="${escapeHtml(s.id)}" title="Zmień nazwę">${IC.edit}</button>
+                  <button class="btn ghost" data-delete-session="${escapeHtml(s.id)}" title="Usuń">${IC.trash}</button>
                 </div>
               </div>
             `
@@ -1269,8 +946,8 @@ function render() {
                 ? `<button class="btn" data-action="quick-blender-snap" title="Podgląd okna Blendera (0 tokenów)">${IC.camera} Blender</button>`
                 : ''
             }
-            <button class="btn ghost" data-open-modal="prompt" title="System Prompt">${IC.fileText}</button>
-            <button class="btn ghost" data-action="compact" title="Kompresuj rozmowę (/compact)">${IC.minimize}</button>
+            <button class="btn ghost" data-open-modal="prompt" title="Globalny System Prompt">${IC.fileText}</button>
+            <button class="btn ghost" data-action="compact" title="Kompresuj rozmowę (/compact lub /compact wskazówka)">${IC.minimize}</button>
             <button class="btn ghost" data-action="export-md" title="Eksportuj do Markdown">${IC.download}</button>
             <button class="btn ghost" data-open-modal="obsidian" title="Zapisz notatkę do Obsidiana">${IC.book}</button>
             <button class="btn" data-open-modal="models" title="Dostawcy, modele, Temperature / Top-p / Top-k">${IC.sliders} Modele</button>
@@ -1338,11 +1015,48 @@ function render() {
                 </div>
               </div>
             `
-                : activeSession.messages
-                    .map((m, idx) =>
-                      renderMessage(m, idx === activeSession.messages.length - 1)
-                    )
-                    .join('')
+                : (() => {
+                    let lastCompactIdx = -1;
+                    for (let i = activeSession.messages.length - 1; i >= 0; i--) {
+                      if (activeSession.messages[i].isCompactionSummary) {
+                        lastCompactIdx = i;
+                        break;
+                      }
+                    }
+                    const parts: string[] = [];
+                    if (lastCompactIdx > 0) {
+                      const archived = activeSession.messages.slice(0, lastCompactIdx);
+                      parts.push(`
+                        <details class="compact-archive" data-archive-id="${escapeHtml(activeSession.id)}" ${openArchiveIds.has(activeSession.id) ? 'open' : ''}>
+                          <summary>
+                            <span>Archiwum sprzed kompresji · ${archived.length} wiad. (kliknij, aby rozwinąć / skopiować)</span>
+                            <span style="font-family:var(--mono);font-size:11px;">nie wysyłane do modelu</span>
+                          </summary>
+                          <div class="compact-archive-body">
+                            ${archived.map((m) => renderMessage(m, false, true)).join('')}
+                          </div>
+                        </details>
+                        <div class="compact-divider">Powyżej skompresowane (nie wysyłane do modelu)</div>
+                      `);
+                    }
+                    const activeStart = lastCompactIdx >= 0 ? lastCompactIdx : 0;
+                    for (let i = activeStart; i < activeSession.messages.length; i++) {
+                      parts.push(
+                        renderMessage(
+                          activeSession.messages[i],
+                          i === activeSession.messages.length - 1,
+                          false
+                        )
+                      );
+                    }
+                    if (
+                      appState.isGenerating &&
+                      appState.liveStatus?.messageId === 'compacting'
+                    ) {
+                      parts.push(renderLiveStatusHtml(appState.liveStatus));
+                    }
+                    return parts.join('');
+                  })()
             }
           </div>
         </main>
@@ -1368,40 +1082,50 @@ function render() {
               : ''
           }
 
-          ${
-            queuedMessages.length > 0
+          ${(() => {
+            const sessionQueue = queuedMessages.filter(
+              (q) => q.sessionId === activeSession.id
+            );
+            return sessionQueue.length > 0
               ? `
             <div class="queue-bar">
-              <div style="font-size:11px;color:var(--muted);font-weight:600;">W kolejce (${queuedMessages.length}) — wyśle się automatycznie po zakończeniu:</div>
-              ${queuedMessages
+              <div style="font-size:11px;color:var(--muted);font-weight:600;">W kolejce (${sessionQueue.length}) — wyśle się automatycznie po zakończeniu:</div>
+              ${sessionQueue
                 .map(
                   (q, i) => `
                 <div class="queue-item">
                   <span class="queue-text">#${i + 1}: ${escapeHtml(q.text || '(załączniki)')}</span>
-                  <button class="btn ghost" data-remove-queue="${q.id}" style="padding:1px 5px;">${IC.x}</button>
+                  <button class="btn ghost" data-remove-queue="${escapeHtml(q.id)}" style="padding:1px 5px;">${IC.x}</button>
                 </div>
               `
                 )
                 .join('')}
             </div>
           `
-              : ''
-          }
+              : '';
+          })()}
 
           <div class="composer-wrap-rel">
+            ${renderChatPromptPopover(appState, chatPromptPopoverOpen, chatPromptDraft)}
             ${
               mentionOpen && mentionFiles.length > 0
                 ? `
               <div class="mention-popup" id="mention-popup">
                 ${mentionFiles
-                  .map(
-                    (f, idx) => `
+                  .map((f, idx) => {
+                    const badge =
+                      f === 'git-diff'
+                        ? 'git status + diff'
+                        : f.endsWith('/')
+                          ? '@folder'
+                          : '@plik';
+                    return `
                   <div class="mention-item ${idx === mentionIndex ? 'selected' : ''}" data-pick-mention="${escapeHtml(f)}">
                     <span>${escapeHtml(f)}</span>
-                    <span style="font-size:10.5px;color:var(--muted)">@załącz</span>
+                    <span style="font-size:10.5px;color:var(--muted)">${badge}</span>
                   </div>
-                `
-                  )
+                `;
+                  })
                   .join('')}
               </div>
             `
@@ -1417,7 +1141,7 @@ function render() {
                     (a) => `
                   <span class="att-chip">
                     ${escapeHtml(a.label)}
-                    <button data-remove-att="${a.id}">×</button>
+                    <button data-remove-att="${escapeHtml(a.id)}">×</button>
                   </span>
                 `
                   )
@@ -1427,7 +1151,7 @@ function render() {
                     (img) => `
                   <span class="att-chip">
                     ${escapeHtml(img.name)}
-                    <button data-remove-img="${img.id}">×</button>
+                    <button data-remove-img="${escapeHtml(img.id)}">×</button>
                   </span>
                 `
                   )
@@ -1442,27 +1166,28 @@ function render() {
                 id="composer-input"
                 class="composer-input"
                 rows="2"
-                placeholder="Wpisz polecenie, @plik aby załączyć plik, wklej zrzut (Ctrl+V) lub /compact..."
+                placeholder="Wpisz polecenie, @plik, @folder/, @git-diff, Ctrl+V obraz, Ctrl+Shift+M głos lub /compact..."
               >${escapeHtml(draftText)}</textarea>
-              ${
-                appState.isGenerating
-                  ? `<div style="display:flex;gap:5px;">
-                       <button class="btn" id="queue-btn" data-action="send" title="Dodaj wiadomość do kolejki">${IC.plus} Kolejkuj</button>
-                       <button class="btn danger" id="stop-btn" data-action="stop">${IC.stop} Stop</button>
-                     </div>`
-                  : `<button class="btn primary" id="send-btn" data-action="send">${IC.send} Wyślij</button>`
-              }
+              <div class="composer-actions">
+                <span id="stt-slot" class="stt-slot">${renderSttControlHtml(appState.sttStatus)}</span>
+                ${
+                  appState.isGenerating
+                    ? `<button class="btn" id="queue-btn" data-action="send" title="Dodaj wiadomość do kolejki">${IC.plus} Kolejkuj</button>
+                       <button class="btn danger" id="stop-btn" data-action="stop">${IC.stop} Stop</button>`
+                    : `<button class="btn primary" id="send-btn" data-action="send">${IC.send} Wyślij</button>`
+                }
+              </div>
             </div>
 
             <div class="composer-toolbar">
               <div class="composer-tools-left">
-                <button class="chip-btn" data-action="attach-selection" title="Dołącz zaznaczenie z edytora">
+                <button class="chip-btn" id="chip-attach-selection" data-action="attach-selection" title="Dołącz zaznaczenie z edytora">
                   ${IC.scissors} Zaznaczenie${edInfo?.hasSelection ? ` (${edInfo.selectionLines})` : ''}
                 </button>
-                <button class="chip-btn" data-action="attach-file" title="Dołącz aktywny plik">
+                <button class="chip-btn" id="chip-attach-file" data-action="attach-file" title="Dołącz aktywny plik">
                   ${IC.fileText} ${edInfo?.fileName ? escapeHtml(edInfo.fileName) : 'Plik'}
                 </button>
-                <button class="chip-btn" data-action="attach-problems" title="Dołącz błędy z Problems">
+                <button class="chip-btn" id="chip-attach-problems" data-action="attach-problems" title="Dołącz błędy z Problems">
                   ${IC.alert} Błędy ${edInfo && edInfo.problemCount > 0 ? `<span class="chip-badge">${edInfo.problemCount}</span>` : ''}
                 </button>
                 <label class="chip-btn" style="cursor:pointer" title="Dodaj obraz (lub Ctrl+V)">
@@ -1472,6 +1197,9 @@ function render() {
               </div>
 
               <div class="composer-tools-left">
+                <button class="chip-btn ${activeSession.customSystemPrompt ? 'active' : ''}" data-action="toggle-chat-prompt" title="${activeSession.customSystemPrompt ? 'Aktywny własny System Prompt dla tego czatu' : 'Ustaw osobny System Prompt tylko dla tej rozmowy (globalny bez zmian)'}">
+                  ${IC.fileText} Prompt czatu
+                </button>
                 <button class="chip-btn ${appState.workspaceToolsEnabled ? 'active' : ''}" data-action="toggle-ws-tools" title="Edycja wielu plików i komendy w terminalu">
                   ${IC.terminal} Pliki i Terminal
                 </button>
@@ -1499,15 +1227,22 @@ function render() {
       </div>
     </div>
 
-    ${activeModal === 'mcp' ? renderMcpModal() : ''}
-    ${activeModal === 'models' ? renderModelsAndSettingsModal() : ''}
-    ${activeModal === 'prompt' ? renderPromptModal() : ''}
-    ${activeModal === 'usage' ? renderUsageModal() : ''}
-    ${activeModal === 'obsidian' ? renderObsidianModal() : ''}
-    ${renderLightboxModal()}
+    ${activeModal === 'mcp' ? renderMcpModal(appState) : ''}
+    ${activeModal === 'models' ? renderModelsAndSettingsModal(appState) : ''}
+    ${activeModal === 'prompt' ? renderPromptModal(appState) : ''}
+    ${activeModal === 'usage' ? renderUsageModal(appState) : ''}
+    ${activeModal === 'obsidian' ? renderObsidianModal(appState) : ''}
+    ${renderLightboxModal(appState, {
+      image: lightboxImage,
+      compareMode: lightboxCompareMode,
+      compareLeftId: lightboxCompareLeftId,
+      compareRightId: lightboxCompareRightId,
+      sliderPct: lightboxSliderPct,
+    })}
   `;
 
   bindDynamicListeners();
+  restoreOpenModalDrafts(modalDraftSnap);
   renderToastOnly();
   syncLiveTimerLoop();
 
@@ -1555,6 +1290,7 @@ function sendCurrentDraft() {
   if (appState.isGenerating) {
     queuedMessages.push({
       id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      sessionId: appState.activeSession.id,
       text,
       images: imgs,
       attachments: atts,
@@ -1595,13 +1331,22 @@ function pickMentionFile(relPath: string) {
 function readFilesAsImages(files: FileList | File[]) {
   for (const file of Array.from(files)) {
     if (!file.type.startsWith('image/')) continue;
+    if (file.size > MAX_UPLOAD_IMAGE_BYTES) {
+      showToast(
+        `Pominięto obraz "${file.name || 'plik'}" — przekracza limit 15 MB.`,
+        'warn'
+      );
+      continue;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       const dataUrl = String(reader.result || '');
       if (!dataUrl) return;
       pendingImages.push({
         id: `paste-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        name: file.name || `screenshot-${new Date().toLocaleTimeString('pl-PL')}.png`,
+        name:
+          file.name ||
+          `screenshot-${new Date().toLocaleTimeString('pl-PL')}.png`,
         mimeType: file.type || 'image/png',
         dataUrl,
       });
@@ -1623,9 +1368,10 @@ function bindSliderLive(
   if (!el || !valEl) return;
   el.addEventListener('input', () => {
     const v = Number(el.value);
-    valEl.textContent = decimals > 0 ? v.toFixed(decimals) : String(Math.round(v));
+    valEl.textContent =
+      decimals > 0 ? v.toFixed(decimals) : String(Math.round(v));
     const pct = Math.min(100, Math.max(0, ((v - min) / (max - min)) * 100));
-    el.style.background = `linear-gradient(to right, #2dd4a7 0%, #2dd4a7 ${pct}%, #333842 ${pct}%, #333842 100%)`;
+    el.style.background = `linear-gradient(to right, #2dd4a7 0%, #2dd4a7 ${pct}%, var(--slider-track, #333842) ${pct}%, var(--slider-track, #333842) 100%)`;
   });
 }
 
@@ -1671,7 +1417,8 @@ function bindDynamicListeners() {
         }
         if (e.key === 'ArrowUp') {
           e.preventDefault();
-          mentionIndex = (mentionIndex - 1 + mentionFiles.length) % mentionFiles.length;
+          mentionIndex =
+            (mentionIndex - 1 + mentionFiles.length) % mentionFiles.length;
           render();
           return;
         }
@@ -1715,6 +1462,7 @@ function bindDynamicListeners() {
   fileInput?.addEventListener('change', () => {
     if (fileInput.files && fileInput.files.length > 0) {
       readFilesAsImages(fileInput.files);
+      fileInput.value = '';
     }
   });
 
@@ -1758,13 +1506,14 @@ function bindDynamicListeners() {
     editingMessageDraft = inlineEditTa.value;
   });
 
-  document.querySelectorAll('details[data-think-id]').forEach((el) => {
-    el.addEventListener('toggle', () => {
-      const id = el.getAttribute('data-think-id');
-      if (!id) return;
-      if ((el as HTMLDetailsElement).open) openThinkingIds.add(id);
-      else openThinkingIds.delete(id);
-    });
+  const compactEditTa = document.getElementById('compact-edit-ta') as HTMLTextAreaElement | null;
+  compactEditTa?.addEventListener('input', () => {
+    editingCompactionDraft = compactEditTa.value;
+  });
+
+  const chatPromptTa = document.getElementById('chat-prompt-ta') as HTMLTextAreaElement | null;
+  chatPromptTa?.addEventListener('input', () => {
+    chatPromptDraft = chatPromptTa.value;
   });
 
   // Project rules toggle inside System Prompt modal
@@ -1826,7 +1575,7 @@ function bindDynamicListeners() {
       const serverId = el.getAttribute('data-mcp-tool-server')!;
       const checkedBoxes = Array.from(
         document.querySelectorAll<HTMLInputElement>(
-          `input[data-mcp-tool-server="${serverId}"]`
+          `input[data-mcp-tool-server="${cssAttrEscape(serverId)}"]`
         )
       )
         .filter((b) => b.checked)
@@ -1844,7 +1593,9 @@ document.addEventListener('click', (e) => {
   const target = e.target as HTMLElement | null;
   if (!target) return;
 
-  if (target.classList.contains('lightbox-backdrop')) {
+  const insideMarkdown = Boolean(target.closest('.msg-content'));
+
+  if (target.classList.contains('lightbox-backdrop') && !insideMarkdown) {
     lightboxImage = null;
     lightboxCompareMode = false;
     render();
@@ -1866,6 +1617,40 @@ document.addEventListener('click', (e) => {
     return;
   }
 
+  // Code block actions (allowed inside .msg-content)
+  const codeBtn = target.closest<HTMLElement>('[data-code-action]');
+  if (codeBtn) {
+    const action = codeBtn.getAttribute('data-code-action');
+    const key = codeBtn.getAttribute('data-code-key')!;
+    const entry = codeBlockStore.get(key);
+    if (!entry) return;
+    if (action === 'copy') {
+      navigator.clipboard.writeText(entry.code);
+      codeBtn.textContent = 'Skopiowano';
+      setTimeout(() => (codeBtn.textContent = 'Kopiuj'), 1300);
+    } else if (action === 'insert') {
+      vscode.postMessage({ type: 'insertCode', code: entry.code });
+    } else if (action === 'diff') {
+      vscode.postMessage({
+        type: 'diffCode',
+        code: entry.code,
+        language: entry.lang,
+      });
+    } else if (action === 'newfile') {
+      vscode.postMessage({
+        type: 'newFileFromCode',
+        code: entry.code,
+        language: entry.lang,
+      });
+    }
+    return;
+  }
+
+  // Defense-in-depth: never dispatch UI/approval/session data-* actions originating from rendered Markdown
+  if (insideMarkdown) {
+    return;
+  }
+
   // Pick @file mention item
   const mentionPick = target.closest<HTMLElement>('[data-pick-mention]');
   if (mentionPick) {
@@ -1880,6 +1665,27 @@ document.addEventListener('click', (e) => {
     queuedMessages = queuedMessages.filter((q) => q.id !== qid);
     render();
     return;
+  }
+
+  const cmpPill = target.closest<HTMLElement>('[data-compare-curr]');
+  if (cmpPill && appState) {
+    e.stopPropagation();
+    const prevId = cmpPill.getAttribute('data-compare-prev');
+    const currId = cmpPill.getAttribute('data-compare-curr');
+    const allImgs = getAllSessionImages(appState);
+    const currImg =
+      allImgs.find((i) => i.id === currId) ||
+      allImgs[allImgs.length - 1] ||
+      null;
+    if (currImg) {
+      lightboxImage = currImg;
+      lightboxCompareMode = true;
+      lightboxCompareLeftId = prevId;
+      lightboxCompareRightId = currImg.id;
+      lightboxSliderPct = 50;
+      render();
+      return;
+    }
   }
 
   const imgCard = target.closest<HTMLElement>('[data-lightbox-id]');
@@ -1918,27 +1724,6 @@ document.addEventListener('click', (e) => {
     return;
   }
 
-  // Code block actions
-  const codeBtn = target.closest<HTMLElement>('[data-code-action]');
-  if (codeBtn) {
-    const action = codeBtn.getAttribute('data-code-action');
-    const key = codeBtn.getAttribute('data-code-key')!;
-    const entry = codeBlockStore.get(key);
-    if (!entry) return;
-    if (action === 'copy') {
-      navigator.clipboard.writeText(entry.code);
-      codeBtn.textContent = 'Skopiowano';
-      setTimeout(() => (codeBtn.textContent = 'Kopiuj'), 1300);
-    } else if (action === 'insert') {
-      vscode.postMessage({ type: 'insertCode', code: entry.code });
-    } else if (action === 'diff') {
-      vscode.postMessage({ type: 'diffCode', code: entry.code, language: entry.lang });
-    } else if (action === 'newfile') {
-      vscode.postMessage({ type: 'newFileFromCode', code: entry.code, language: entry.lang });
-    }
-    return;
-  }
-
   // Approval buttons
   const apprBtn = target.closest<HTMLElement>('[data-approval-decision]');
   if (apprBtn) {
@@ -1950,17 +1735,36 @@ document.addEventListener('click', (e) => {
     return;
   }
 
-  // Provider config save / sync / custom model
+  // Provider config save / clear key / sync / custom model
+  const clearKeyBtn = target.closest<HTMLElement>('[data-clear-provider-key]');
+  if (clearKeyBtn) {
+    const id = clearKeyBtn.getAttribute(
+      'data-clear-provider-key'
+    ) as ProviderVendor;
+    const keyEl = document.querySelector<HTMLInputElement>(
+      `input[data-prov-key="${cssAttrEscape(id)}"]`
+    );
+    if (keyEl) keyEl.value = '';
+    vscode.postMessage({ type: 'clearProviderApiKey', id });
+    return;
+  }
+
   const saveProv = target.closest<HTMLElement>('[data-save-provider]');
   if (saveProv) {
     const id = saveProv.getAttribute('data-save-provider') as ProviderVendor;
-    const urlEl = document.querySelector<HTMLInputElement>(`input[data-prov-url="${id}"]`);
-    const keyEl = document.querySelector<HTMLInputElement>(`input[data-prov-key="${id}"]`);
+    const urlEl = document.querySelector<HTMLInputElement>(
+      `input[data-prov-url="${cssAttrEscape(id)}"]`
+    );
+    const keyEl = document.querySelector<HTMLInputElement>(
+      `input[data-prov-key="${cssAttrEscape(id)}"]`
+    );
+    const typedKey = keyEl?.value ? keyEl.value : '__KEEP__';
+    if (keyEl) keyEl.value = '';
     vscode.postMessage({
       type: 'saveProviderConfig',
       id,
       baseUrl: urlEl?.value.trim() || '',
-      apiKey: keyEl?.value ? keyEl.value : '__KEEP__',
+      apiKey: typedKey,
     });
     return;
   }
@@ -1976,13 +1780,18 @@ document.addEventListener('click', (e) => {
 
   const addCustom = target.closest<HTMLElement>('[data-add-custom-model]');
   if (addCustom) {
-    const id = addCustom.getAttribute('data-add-custom-model') as ProviderVendor;
-    const inp = document.querySelector<HTMLInputElement>(`input[data-prov-custom-model="${id}"]`);
+    const id = addCustom.getAttribute(
+      'data-add-custom-model'
+    ) as ProviderVendor;
+    const inp = document.querySelector<HTMLInputElement>(
+      `input[data-prov-custom-model="${cssAttrEscape(id)}"]`
+    );
     const modelId = inp?.value.trim() || '';
     if (!modelId) {
       showToast('Wpisz ID modelu.', 'warn');
       return;
     }
+    if (inp) inp.value = '';
     vscode.postMessage({ type: 'addCustomModel', providerId: id, modelId });
     return;
   }
@@ -1993,7 +1802,11 @@ document.addEventListener('click', (e) => {
     const id = quickMcp.getAttribute('data-quick-mcp')!;
     const cfg = appState.mcpConfigs.find((c) => c.id === id);
     if (cfg) {
-      vscode.postMessage({ type: 'toggleMcpServer', id, enabled: !cfg.enabled });
+      vscode.postMessage({
+        type: 'toggleMcpServer',
+        id,
+        enabled: !cfg.enabled,
+      });
     }
     return;
   }
@@ -2017,7 +1830,10 @@ document.addEventListener('click', (e) => {
   const delSess = target.closest<HTMLElement>('[data-delete-session]');
   if (delSess) {
     e.stopPropagation();
-    vscode.postMessage({ type: 'deleteSession', id: delSess.getAttribute('data-delete-session') });
+    vscode.postMessage({
+      type: 'deleteSession',
+      id: delSess.getAttribute('data-delete-session'),
+    });
     return;
   }
 
@@ -2025,44 +1841,86 @@ document.addEventListener('click', (e) => {
   if (renSess && appState) {
     e.stopPropagation();
     const id = renSess.getAttribute('data-rename-session')!;
-    const cur = appState.sessions.find((s) => s.id === id);
-    const title = window.prompt('Nowa nazwa rozmowy:', cur?.title || '');
-    if (title !== null && title.trim()) {
-      vscode.postMessage({ type: 'renameSession', id, title: title.trim() });
-    }
+    vscode.postMessage({ type: 'promptRenameSession', id });
     return;
   }
 
   const selSess = target.closest<HTMLElement>('[data-select-session]');
   if (selSess) {
-    vscode.postMessage({ type: 'selectSession', id: selSess.getAttribute('data-select-session') });
+    vscode.postMessage({
+      type: 'selectSession',
+      id: selSess.getAttribute('data-select-session'),
+    });
     return;
   }
 
   // MCP modal buttons
   const mcpRestart = target.closest<HTMLElement>('[data-mcp-restart]');
   if (mcpRestart) {
-    vscode.postMessage({ type: 'restartMcpServer', id: mcpRestart.getAttribute('data-mcp-restart') });
+    vscode.postMessage({
+      type: 'restartMcpServer',
+      id: mcpRestart.getAttribute('data-mcp-restart'),
+    });
     return;
   }
   const mcpDel = target.closest<HTMLElement>('[data-mcp-delete]');
   if (mcpDel) {
-    vscode.postMessage({ type: 'deleteMcpServer', id: mcpDel.getAttribute('data-mcp-delete') });
+    vscode.postMessage({
+      type: 'deleteMcpServer',
+      id: mcpDel.getAttribute('data-mcp-delete'),
+    });
     return;
   }
   const mcpAll = target.closest<HTMLElement>('[data-mcp-tools-all]');
   if (mcpAll) {
-    vscode.postMessage({ type: 'setMcpEnabledTools', id: mcpAll.getAttribute('data-mcp-tools-all'), enabledTools: null });
+    vscode.postMessage({
+      type: 'setMcpEnabledTools',
+      id: mcpAll.getAttribute('data-mcp-tools-all'),
+      enabledTools: null,
+    });
     return;
   }
   const mcpNone = target.closest<HTMLElement>('[data-mcp-tools-none]');
   if (mcpNone) {
-    vscode.postMessage({ type: 'setMcpEnabledTools', id: mcpNone.getAttribute('data-mcp-tools-none'), enabledTools: [] });
+    vscode.postMessage({
+      type: 'setMcpEnabledTools',
+      id: mcpNone.getAttribute('data-mcp-tools-none'),
+      enabledTools: [],
+    });
     return;
   }
   const mcpEss = target.closest<HTMLElement>('[data-mcp-tools-essential]');
   if (mcpEss) {
-    vscode.postMessage({ type: 'applyBlenderEssentialPreset', id: mcpEss.getAttribute('data-mcp-tools-essential') });
+    vscode.postMessage({
+      type: 'applyBlenderEssentialPreset',
+      id: mcpEss.getAttribute('data-mcp-tools-essential'),
+    });
+    return;
+  }
+  const mcpApplyPreset = target.closest<HTMLElement>('[data-mcp-apply-preset]');
+  if (mcpApplyPreset) {
+    vscode.postMessage({
+      type: 'applyMcpPreset',
+      id: mcpApplyPreset.getAttribute('data-mcp-server'),
+      presetId: mcpApplyPreset.getAttribute('data-mcp-apply-preset'),
+    });
+    return;
+  }
+  const mcpSavePreset = target.closest<HTMLElement>('[data-mcp-save-preset]');
+  if (mcpSavePreset) {
+    vscode.postMessage({
+      type: 'promptSaveMcpPreset',
+      id: mcpSavePreset.getAttribute('data-mcp-save-preset'),
+    });
+    return;
+  }
+  const mcpDelPreset = target.closest<HTMLElement>('[data-mcp-delete-preset]');
+  if (mcpDelPreset) {
+    vscode.postMessage({
+      type: 'deleteMcpPreset',
+      id: mcpDelPreset.getAttribute('data-mcp-server'),
+      presetId: mcpDelPreset.getAttribute('data-mcp-delete-preset'),
+    });
     return;
   }
   const mcpTpl = target.closest<HTMLElement>('[data-mcp-template]');
@@ -2070,7 +1928,9 @@ document.addEventListener('click', (e) => {
     const kind = mcpTpl.getAttribute('data-mcp-template');
     const idEl = document.getElementById('mcp-new-id') as HTMLInputElement;
     const cmdEl = document.getElementById('mcp-new-cmd') as HTMLInputElement;
-    const argsEl = document.getElementById('mcp-new-args') as HTMLTextAreaElement;
+    const argsEl = document.getElementById(
+      'mcp-new-args'
+    ) as HTMLTextAreaElement;
     if (kind === 'blender') {
       idEl.value = 'blender';
       cmdEl.value = 'uv';
@@ -2085,7 +1945,10 @@ document.addEventListener('click', (e) => {
 
   const resetUsageBtn = target.closest<HTMLElement>('[data-reset-usage]');
   if (resetUsageBtn) {
-    vscode.postMessage({ type: 'resetUsage', scope: resetUsageBtn.getAttribute('data-reset-usage') });
+    vscode.postMessage({
+      type: 'resetUsage',
+      scope: resetUsageBtn.getAttribute('data-reset-usage'),
+    });
     return;
   }
 
@@ -2094,9 +1957,53 @@ document.addEventListener('click', (e) => {
   const action = actionBtn.getAttribute('data-action');
 
   switch (action) {
+    case 'toggle-chat-prompt':
+      chatPromptPopoverOpen = !chatPromptPopoverOpen;
+      if (chatPromptPopoverOpen && appState) {
+        chatPromptDraft = appState.activeSession.customSystemPrompt || '';
+      }
+      render();
+      if (chatPromptPopoverOpen) {
+        document.getElementById('chat-prompt-ta')?.focus();
+      }
+      break;
+    case 'close-chat-prompt':
+      chatPromptPopoverOpen = false;
+      render();
+      break;
+    case 'save-chat-prompt': {
+      const val =
+        (document.getElementById('chat-prompt-ta') as HTMLTextAreaElement)
+          ?.value ?? chatPromptDraft;
+      chatPromptPopoverOpen = false;
+      vscode.postMessage({ type: 'setCustomSystemPrompt', prompt: val });
+      render();
+      showToast(
+        val.trim()
+          ? 'Zapisano osobny prompt dla tego czatu.'
+          : 'Przywrócono globalny System Prompt.'
+      );
+      break;
+    }
+    case 'clear-chat-prompt':
+      chatPromptPopoverOpen = false;
+      chatPromptDraft = '';
+      vscode.postMessage({ type: 'setCustomSystemPrompt', clear: true });
+      render();
+      showToast('Ten czat korzysta teraz z globalnego System Promptu.');
+      break;
+    case 'continue-max-steps':
+      vscode.postMessage({
+        type: 'continueAfterMaxSteps',
+        messageId: actionBtn.getAttribute('data-id')!,
+      });
+      break;
     case 'toggle-ws-tools':
       if (appState) {
-        vscode.postMessage({ type: 'toggleWorkspaceTools', enabled: !appState.workspaceToolsEnabled });
+        vscode.postMessage({
+          type: 'toggleWorkspaceTools',
+          enabled: !appState.workspaceToolsEnabled,
+        });
       }
       break;
     case 'toggle-sidebar':
@@ -2133,9 +2040,15 @@ document.addEventListener('click', (e) => {
       break;
     case 'obsidian-save-full':
     case 'obsidian-save-summary': {
-      const folder = (document.getElementById('obs-dir') as HTMLInputElement).value.trim();
-      const title = (document.getElementById('obs-title') as HTMLInputElement).value.trim();
-      const tags = (document.getElementById('obs-tags') as HTMLInputElement).value.trim();
+      const folder = (
+        document.getElementById('obs-dir') as HTMLInputElement
+      ).value.trim();
+      const title = (
+        document.getElementById('obs-title') as HTMLInputElement
+      ).value.trim();
+      const tags = (
+        document.getElementById('obs-tags') as HTMLInputElement
+      ).value.trim();
       activeModal = null;
       render();
       vscode.postMessage({
@@ -2186,20 +2099,63 @@ document.addEventListener('click', (e) => {
       const id = actionBtn.getAttribute('data-id')!;
       const text = editingMessageDraft;
       editingMessageId = null;
-      vscode.postMessage({ type: 'editAndResend', messageId: id, newText: text });
+      vscode.postMessage({
+        type: 'editAndResend',
+        messageId: id,
+        newText: text,
+      });
       render();
       break;
     }
+    case 'start-edit-compact': {
+      const id = actionBtn.getAttribute('data-id')!;
+      const msg = appState?.activeSession.messages.find((m) => m.id === id);
+      if (msg) {
+        editingCompactionId = id;
+        editingCompactionDraft = msg.content;
+        render();
+        document.getElementById('compact-edit-ta')?.focus();
+      }
+      break;
+    }
+    case 'cancel-edit-compact':
+      editingCompactionId = null;
+      render();
+      break;
+    case 'save-edit-compact': {
+      const id = actionBtn.getAttribute('data-id')!;
+      const content =
+        (document.getElementById('compact-edit-ta') as HTMLTextAreaElement)
+          ?.value ?? editingCompactionDraft;
+      editingCompactionId = null;
+      vscode.postMessage({
+        type: 'updateCompactionSummary',
+        messageId: id,
+        content,
+      });
+      render();
+      showToast('Zaktualizowano pamięć sesji.');
+      break;
+    }
     case 'regenerate':
-      vscode.postMessage({ type: 'regenerate', messageId: actionBtn.getAttribute('data-id')! });
+      vscode.postMessage({
+        type: 'regenerate',
+        messageId: actionBtn.getAttribute('data-id')!,
+      });
       break;
     case 'import-cline-mcp':
       vscode.postMessage({ type: 'importClineMcp' });
       break;
     case 'add-mcp-server': {
-      const id = (document.getElementById('mcp-new-id') as HTMLInputElement).value.trim();
-      const command = (document.getElementById('mcp-new-cmd') as HTMLInputElement).value.trim();
-      const args = (document.getElementById('mcp-new-args') as HTMLTextAreaElement).value
+      const id = (
+        document.getElementById('mcp-new-id') as HTMLInputElement
+      ).value.trim();
+      const command = (
+        document.getElementById('mcp-new-cmd') as HTMLInputElement
+      ).value.trim();
+      const args = (
+        document.getElementById('mcp-new-args') as HTMLTextAreaElement
+      ).value
         .split(/\r?\n/)
         .map((s) => s.trim())
         .filter(Boolean);
@@ -2220,37 +2176,62 @@ document.addEventListener('click', (e) => {
       break;
     }
     case 'save-sampling': {
-      const maxOutRaw = (document.getElementById('s-maxout') as HTMLInputElement).value.trim();
+      const maxOutRaw = (
+        document.getElementById('s-maxout') as HTMLInputElement
+      ).value.trim();
       const sampling: Partial<SamplingSettings> = {
-        temperature: Number((document.getElementById('s-temp') as HTMLInputElement).value),
-        topP: Number((document.getElementById('s-topp') as HTMLInputElement).value),
-        topK: Number((document.getElementById('s-topk') as HTMLInputElement).value),
+        temperature: Number(
+          (document.getElementById('s-temp') as HTMLInputElement).value
+        ),
+        topP: Number(
+          (document.getElementById('s-topp') as HTMLInputElement).value
+        ),
+        topK: Number(
+          (document.getElementById('s-topk') as HTMLInputElement).value
+        ),
         maxOutputTokens: maxOutRaw ? Math.max(1, Number(maxOutRaw)) : null,
       };
       vscode.postMessage({ type: 'saveSampling', sampling });
       showToast('Zapisano parametry dla modeli lokalnych.');
       break;
     }
-    case 'save-prompt-chat': {
-      const prompt = (document.getElementById('sys-prompt-ta') as HTMLTextAreaElement).value;
-      vscode.postMessage({ type: 'setCustomSystemPrompt', prompt });
-      activeModal = null;
-      render();
-      showToast('Zaktualizowano System Prompt dla tej rozmowy.');
+    case 'save-stt': {
+      const model = ((
+        document.getElementById('stt-model') as HTMLSelectElement
+      )?.value || 'small') as SttModelSize;
+      const language = ((
+        document.getElementById('stt-lang') as HTMLSelectElement
+      )?.value || 'pl') as SttLanguage;
+      const autoSend = Boolean(
+        (document.getElementById('stt-autosend') as HTMLInputElement)?.checked
+      );
+      const settings: Partial<SttSettings> = { model, language, autoSend };
+      vscode.postMessage({ type: 'saveSttSettings', settings });
+      showToast(
+        `Zapisano STT: faster-whisper ${model} (${language.toUpperCase()}).`
+      );
       break;
     }
+    case 'toggle-voice':
+      vscode.postMessage({ type: 'toggleVoice' });
+      break;
+    case 'cancel-voice':
+      vscode.postMessage({ type: 'cancelVoice' });
+      break;
     case 'save-prompt-default': {
-      const prompt = (document.getElementById('sys-prompt-ta') as HTMLTextAreaElement).value;
+      const prompt = (
+        document.getElementById('sys-prompt-ta') as HTMLTextAreaElement
+      ).value;
       vscode.postMessage({ type: 'setDefaultSystemPrompt', prompt });
       activeModal = null;
       render();
-      showToast('Zapisano domyślny System Prompt.');
+      showToast('Zapisano globalny System Prompt.');
       break;
     }
   }
 });
 
-  // Global capture listener for <details> toggles (works across both full render and live stream patches!)
+// Single global capture listener for <details> toggles (works across both full render and live stream patches!)
 document.addEventListener(
   'toggle',
   (e) => {
@@ -2266,6 +2247,18 @@ document.addEventListener(
     if (toolId) {
       if (el.open) openToolIds.add(toolId);
       else openToolIds.delete(toolId);
+      return;
+    }
+    const compactId = el.getAttribute('data-compact-id');
+    if (compactId) {
+      if (el.open) openCompactIds.add(compactId);
+      else openCompactIds.delete(compactId);
+      return;
+    }
+    const archiveId = el.getAttribute('data-archive-id');
+    if (archiveId) {
+      if (el.open) openArchiveIds.add(archiveId);
+      else openArchiveIds.delete(archiveId);
     }
   },
   true
@@ -2275,6 +2268,10 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (lightboxImage) {
       lightboxImage = null;
+      lightboxCompareMode = false;
+      render();
+    } else if (chatPromptPopoverOpen) {
+      chatPromptPopoverOpen = false;
       render();
     } else if (activeModal) {
       activeModal = null;
@@ -2290,27 +2287,36 @@ window.addEventListener('message', (event) => {
   switch (msg.type) {
     case 'state': {
       const wasGenerating = Boolean(appState?.isGenerating);
+      const prevSessionId = appState?.activeSession.id ?? null;
       const prevLen = appState?.activeSession.messages.length ?? 0;
       appState = msg.state;
       render();
-      if ((appState?.activeSession.messages.length ?? 0) > prevLen) {
+      if (
+        appState?.activeSession.id === prevSessionId &&
+        (appState?.activeSession.messages.length ?? 0) > prevLen
+      ) {
         forceScrollFeedToBottom();
       }
-      // Auto-dequeue next queued message as soon as generation finishes cleanly
+      // Auto-dequeue next queued message ONLY for the session in which it was queued
       if (
         wasGenerating &&
         !appState?.isGenerating &&
         !userManuallyStopped &&
-        queuedMessages.length > 0
+        appState?.activeSession.id === prevSessionId
       ) {
-        const next = queuedMessages.shift()!;
-        vscode.postMessage({
-          type: 'sendMessage',
-          text: next.text,
-          images: next.images,
-          attachments: next.attachments,
-        });
-        render();
+        const nextIdx = queuedMessages.findIndex(
+          (q) => q.sessionId === appState!.activeSession.id
+        );
+        if (nextIdx !== -1) {
+          const [next] = queuedMessages.splice(nextIdx, 1);
+          vscode.postMessage({
+            type: 'sendMessage',
+            text: next.text,
+            images: next.images,
+            attachments: next.attachments,
+          });
+          render();
+        }
       }
       break;
     }
@@ -2325,13 +2331,8 @@ window.addEventListener('message', (event) => {
     case 'editorInfo': {
       if (appState) {
         appState.activeEditorInfo = msg.activeEditorInfo;
-        const activeEl = document.activeElement;
-        const isTyping =
-          activeEl &&
-          (activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT');
-        if (!activeModal && !editingMessageId && !isTyping) {
-          render();
-        }
+        // Patch ONLY the 3 editor toolbar chips without rebuilding DOM or losing text selections/modals!
+        patchEditorInfoChipsDom();
       }
       break;
     }
@@ -2341,24 +2342,37 @@ window.addEventListener('message', (event) => {
         (m) => m.id === msg.messageId
       );
       if (!target) return;
-      if (msg.thinkingDelta) {
+      const hadContentBefore = Boolean(target.content);
+      const slotsToPatch: StreamSlot[] = [];
+
+      if (typeof msg.replaceThinking === 'string') {
+        target.thinking = msg.replaceThinking;
+        slotsToPatch.push('thinking');
+      } else if (msg.thinkingDelta) {
         target.thinking = (target.thinking || '') + msg.thinkingDelta;
+        slotsToPatch.push('thinking');
       }
-      if (msg.textDelta) {
+
+      if (typeof msg.replaceText === 'string') {
+        target.content = msg.replaceText;
+        slotsToPatch.push('content');
+      } else if (typeof msg.fullText === 'string') {
+        target.content = msg.fullText;
+        slotsToPatch.push('content');
+      } else if (msg.textDelta) {
         target.content = (target.content || '') + msg.textDelta;
+        slotsToPatch.push('content');
       }
-      scheduleStreamPatch(msg.messageId);
-      break;
-    }
-    case 'toolUpdate': {
-      if (!appState) return;
-      const target = appState.activeSession.messages.find(
-        (m) => m.id === msg.messageId
-      );
-      if (!target) return;
-      target.toolCalls = msg.toolCalls;
-      target.images = msg.images;
-      scheduleStreamPatch(msg.messageId);
+
+      // When transitioning from thinking-only to first content chunk, update thinking header once
+      // so the pulsing "Thinking..." dot switches to static "Thinking"
+      if (!hadContentBefore && Boolean(target.content) && target.thinking) {
+        if (!slotsToPatch.includes('thinking')) slotsToPatch.push('thinking');
+      }
+
+      if (slotsToPatch.length > 0) {
+        scheduleStreamPatch(msg.messageId, ...slotsToPatch);
+      }
       break;
     }
     case 'activityUpdate': {
@@ -2368,10 +2382,22 @@ window.addEventListener('message', (event) => {
         (m) => m.id === msg.messageId
       );
       if (target) {
+        const slotsToPatch: StreamSlot[] = ['activity'];
         target.activityLog = msg.activityLog;
         target.toolCalls = msg.toolCalls;
+
+        const prevImgSig = (target.images || []).map((i) => i.id).join(',');
+        const nextImgSig = (msg.images || []).map((i: any) => i.id).join(',');
         target.images = msg.images;
-        scheduleStreamPatch(msg.messageId);
+        if (prevImgSig !== nextImgSig) {
+          slotsToPatch.push('images');
+        }
+
+        if (typeof msg.content === 'string' && msg.content !== target.content) {
+          target.content = msg.content;
+          slotsToPatch.push('content');
+        }
+        scheduleStreamPatch(msg.messageId, ...slotsToPatch);
       }
       syncLiveTimerLoop();
       break;
@@ -2381,6 +2407,47 @@ window.addEventListener('message', (event) => {
         pendingAttachments.push(msg.attachment);
         render();
         document.getElementById('composer-input')?.focus();
+      }
+      break;
+    }
+    case 'addImageAttachment': {
+      if (msg.image) {
+        pendingImages.push(msg.image);
+        render();
+        document.getElementById('composer-input')?.focus();
+      }
+      break;
+    }
+    case 'sttStatus': {
+      if (appState && msg.sttStatus) {
+        appState.sttStatus = msg.sttStatus as SttStatus;
+        const slot = document.getElementById('stt-slot');
+        if (slot) {
+          slot.innerHTML = renderSttControlHtml(appState.sttStatus);
+        }
+        syncLiveTimerLoop();
+      }
+      break;
+    }
+    case 'sttTranscript': {
+      const spoken = String(msg.text || '').trim();
+      if (spoken) {
+        const ta = document.getElementById(
+          'composer-input'
+        ) as HTMLTextAreaElement | null;
+        const current = ta ? ta.value : draftText;
+        const sep = current.length > 0 && !/\s$/.test(current) ? ' ' : '';
+        draftText = current + sep + spoken;
+        if (ta) {
+          ta.value = draftText;
+          ta.style.height = 'auto';
+          ta.style.height = `${Math.min(220, Math.max(36, ta.scrollHeight))}px`;
+          ta.focus();
+          ta.setSelectionRange(draftText.length, draftText.length);
+        }
+        if (msg.autoSend) {
+          sendCurrentDraft();
+        }
       }
       break;
     }
